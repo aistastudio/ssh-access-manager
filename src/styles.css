@@ -1,0 +1,91 @@
+@import "tailwindcss";
+@import "./workspace.css";
+
+/* Токены оформления. Значения берутся из переменных, а не из магических чисел,
+   поэтому светлая и тёмная темы переключаются без дублирования правил. */
+@theme inline {
+  --color-background: var(--background);
+  --color-surface: var(--surface);
+  --color-surface-muted: var(--muted);
+  --color-foreground: var(--foreground);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-danger: var(--danger);
+  --color-danger-foreground: var(--danger-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-ring: var(--ring);
+
+  --radius-card: 8px;
+  --radius-control: 6px;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+
+:root {
+  --accent-foreground: white;
+  --danger: #b52838;
+  --danger-foreground: white;
+  --warning-foreground: white;
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  --accent-foreground: #211d37;
+  --danger: #ff9da7;
+  --danger-foreground: #302129;
+  --warning-foreground: #302619;
+  color-scheme: dark;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: color-mix(in oklab, var(--accent) 25%, transparent);
+  }
+}
+
+@layer utilities {
+  .tnum {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .fingerprint {
+    font-family: var(--font-mono);
+    font-size: 0.8125rem;
+    word-break: break-all;
+  }
+}
+
+/* Движение остаётся только там, где оно не мешает восприятию. */
+@media (prefers-reduced-motion: no-preference) {
+  .transition-motion {
+    transition:
+      background-color 140ms ease,
+      border-color 140ms ease,
+      color 140ms ease,
+      transform 140ms ease;
+  }
+}

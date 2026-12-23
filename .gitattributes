@@ -1,0 +1,12 @@
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.rs text eol=lf
+*.png binary
+*.ico binary
+*.icns binary
+/.myc export-ignore
+/SSH_ACCESS_TAURI_SPEC.md export-ignore
+# Preserve upstream notice text byte-for-byte, including original line endings.
+/scripts/licenses/** -text -whitespace
+/public/licenses/** -text

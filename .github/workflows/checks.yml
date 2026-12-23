@@ -1,0 +1,36 @@
+name: Checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Desktop / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - name: Test the Rust workspace
+        if: runner.os == 'macOS'
+        run: cargo +stable test --workspace --locked
+      - name: Test the audit collector
+        if: runner.os == 'macOS'
+        run: python3 -m unittest discover -s tests
+      - name: Compile the desktop app with embedded assets
+        run: cargo +stable build -p ssh-access-manager --features custom-protocol --locked

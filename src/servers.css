@@ -1,0 +1,130 @@
+/* Список серверов и профиль подключения. */
+@media (min-width: 980px) {
+  .panes { grid-template-columns: clamp(320px, 35%, 410px) minmax(0, 1fr); }
+}
+.server-list,
+.server-list .list-tools { background: var(--surface); }
+.server-list .list-tools {
+  padding: 24px 20px 0;
+  gap: 14px;
+  border-bottom: 1px solid var(--border);
+}
+.list-tools .row-between {
+  gap: 8px;
+  min-height: 34px;
+}
+.list-tools h1 { font-size: 21px; }
+.list-tools fieldset { min-width: 0; }
+.list-tools .search-field {
+  background: var(--background);
+  height: 36px;
+}
+.list-tools .search-field input { min-width: 0; }
+.server-list .filters { gap: 16px; }
+.server-list .filters button {
+  padding: 4px 0 10px;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  margin-bottom: -1px;
+}
+.server-list .filters button[aria-pressed="true"] {
+  background: transparent;
+  border-bottom-color: var(--accent);
+}
+.filters small { font-variant-numeric: tabular-nums; }
+.server-rows { padding: 8px 0 18px; }
+.server-rows li {
+  gap: 4px;
+  border: 0;
+  border-inline-start: 3px solid transparent;
+  border-radius: 0;
+  margin: 0;
+  padding-inline-end: 10px;
+}
+.server-rows li[data-selected="true"] {
+  border-inline-start-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  box-shadow: none;
+}
+.server-rows .pick {
+  padding: 13px 3px 13px 16px;
+  gap: 11px;
+  border-radius: 0;
+}
+.server-rows .pick:focus-visible { outline-offset: -2px; }
+.server-rows .host-icon {
+  width: 24px;
+  height: 24px;
+  background: none;
+  border: 0;
+  border-radius: 0;
+}
+.server-rows .row-name { gap: 3px; }
+.server-rows .row-name b { font-size: 14px; }
+.server-rows .row-name small { margin-top: 2px; flex-wrap: wrap; }
+.server-rows .favorite { margin: 8px 0 0; }
+
+.profile-pane { padding-inline: clamp(24px, 3vw, 44px); }
+.profile-pane .pane-top { margin-bottom: 28px; }
+.profile-heading > div { min-width: 0; }
+.profile-heading h2 {
+  font-size: 28px;
+  letter-spacing: -0.65px;
+  margin-bottom: 5px;
+}
+.profile-heading code { display: block; }
+.profile-heading .trust-line {
+  display: flex;
+  margin-top: 9px;
+  gap: 6px;
+}
+.profile-actions .btn {
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  min-height: 38px;
+  padding-block: 8px;
+  white-space: normal;
+}
+.profile-actions .profile-copy {
+  flex: 0 0 38px;
+  padding-inline: 0;
+}
+.profile > .facts {
+  padding-top: 18px;
+  margin-top: 4px;
+}
+.profile > .facts h3 { margin-bottom: 14px; }
+.profile > .facts dl {
+  grid-template-columns: minmax(104px, 30%) minmax(0, 1fr);
+  gap: 9px 16px;
+}
+.profile > .check-box,
+.profile > .audit-panel > .check-box,
+.profile > .install-link {
+  padding: 16px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+}
+.profile > .check-box > div { min-width: min(180px, 100%); }
+.profile > .check-box .btn { max-width: 100%; white-space: normal; }
+.profile > .install-link:hover:not(:disabled) {
+  color: var(--accent);
+  background: transparent;
+}
+@media (min-width: 980px) and (max-width: 1030px) {
+  .server-list .list-tools { padding-inline: 15px; }
+  .server-rows .pick { padding-inline-start: 11px; }
+}
+@media (max-width: 979px) {
+  .profile-pane .pane-top { margin-bottom: 20px; }
+  .profile-heading h2 { font-size: 25px; }
+  .server-rows .pick { align-items: flex-start; }
+  .server-rows .narrow-only { align-self: center; }
+}
+@media (max-width: 520px) {
+  .profile-pane { padding-inline: 18px; }
+  .profile > .facts dl { grid-template-columns: minmax(84px, 35%) minmax(0, 1fr); gap: 9px 12px; }
+}

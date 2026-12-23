@@ -1,0 +1,37 @@
+# macOS
+.DS_Store
+
+# Rust / Tauri
+target/
+**/target/
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+
+# Локальные данные и логи
+*.log
+
+# Схемы генерируются tauri-build
+gen/schemas
+src-tauri/gen/schemas
+
+# Local workspace, private keys and generated artifacts
+/.myc/
+/.ssh/
+/.ssh-access/
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.pfx
+*.key
+*.ppk
+*.p8
+*.mobileprovision
+*.keychain-db
+__pycache__/
+*.py[cod]
+/release/
