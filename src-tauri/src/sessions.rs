@@ -1,7 +1,8 @@
 //! Вкладке доступен только PTY системного SSH для проверенного профиля.
 //! На клиент не передаются аргументы запуска, переменные среды или путь к программе.
 use crate::{
-    connect,
+    app_lock::AppLock,
+    clipboard, connect,
     history::{Attempt, Kind},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -11,7 +12,10 @@ use ssh_access_core::{profiles::ServerProfile, CoreError, Result};
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -34,6 +38,7 @@ struct Session {
     master: Master,
     stop: mpsc::Sender<()>,
     status: mpsc::Receiver<u32>,
+    active: Arc<AtomicBool>,
 }
 #[derive(Serialize)]
 pub struct Frame {
@@ -162,10 +167,12 @@ impl Session {
         let handle = master.clone();
         let (stop, cancel) = mpsc::channel();
         let (finished, status) = mpsc::channel();
+        let active = Arc::new(AtomicBool::new(true));
+        let child_active = active.clone();
         // Единственный владелец процесса ждёт его завершения и освобождает
         // ConPTY даже при заблокированном чтении или закрытии окна.
         std::thread::spawn(move || {
-            let code = supervise(child, cancel, attempt);
+            let code = supervise(child, cancel, attempt, &child_active);
             let _ = finished.send(code);
             if let Ok(mut guard) = handle.lock() {
                 guard.take();
@@ -178,6 +185,7 @@ impl Session {
             master,
             stop,
             status,
+            active,
         })
     }
 
@@ -195,10 +203,12 @@ fn supervise(
     mut child: Box<dyn Child + Send + Sync>,
     cancel: mpsc::Receiver<()>,
     attempt: Attempt,
+    active: &AtomicBool,
 ) -> u32 {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                active.store(false, Ordering::Release);
                 let code = status.exit_code();
                 attempt.exit(Some(code), false);
                 return code;
@@ -212,6 +222,7 @@ fn supervise(
                 continue
             }
             result => {
+                active.store(false, Ordering::Release);
                 let _ = child.kill();
                 let _ = child.wait();
                 attempt.exit(None, result.is_ok());
@@ -261,6 +272,15 @@ impl Sessions {
     fn with<T>(&self, id: &str, f: impl FnOnce(&Session) -> T) -> Result<T> {
         let store = self.0.lock().map_err(pty_error)?;
         Ok(f(store.sessions.get(id).ok_or_else(ended)?))
+    }
+
+    fn with_active(&self, id: &str, work: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.with(id, |session| {
+            if !session.active.load(Ordering::Acquire) {
+                return Err(ended());
+            }
+            work()
+        })?
     }
 
     // Одновременно передаём не больше одного блока на вкладку. Следующий
@@ -385,9 +405,72 @@ pub async fn session_resize(
 }
 
 #[tauri::command]
+pub async fn session_copy_text(
+    id: String,
+    text: String,
+    window: tauri::WebviewWindow,
+    gate: tauri::State<'_, AppLock>,
+    sessions: tauri::State<'_, Sessions>,
+) -> Result<()> {
+    let text = zeroize::Zeroizing::new(text);
+    clipboard::validate_session_text(&text)?;
+    let gate = gate.inner().clone();
+    let sessions = sessions.inner().clone();
+    let caller = window.clone();
+    let (send, mut receive) = tauri::async_runtime::channel(1);
+    window
+        .run_on_main_thread(move || {
+            let result = gate.while_unlocked(|| {
+                sessions.with_active(&id, || {
+                    if !caller
+                        .is_focused()
+                        .map_err(|_| clipboard::session_copy_error())?
+                    {
+                        return Err(CoreError::invalid("Окно приложения не в фокусе."));
+                    }
+                    clipboard::write_session_text(&caller, &text)
+                })
+            });
+            let _ = send.try_send(result);
+        })
+        .map_err(|_| clipboard::session_copy_error())?;
+    receive
+        .recv()
+        .await
+        .ok_or_else(clipboard::session_copy_error)?
+}
+
+#[tauri::command]
 pub async fn session_close(id: String, sessions: tauri::State<'_, Sessions>) -> Result<()> {
     let sessions = sessions.inner().clone();
     crate::blocking(move || sessions.close(&id)).await
+}
+
+#[cfg(test)]
+#[test]
+fn session_copy_requires_an_existing_live_session() {
+    let sessions = Sessions::default();
+    assert!(sessions
+        .with_active("fixture", || panic!("write for an unknown session"))
+        .is_err());
+
+    let active = Arc::new(AtomicBool::new(true));
+    sessions.0.lock().unwrap().sessions.insert(
+        "fixture".into(),
+        Session {
+            reader: Arc::new(Mutex::new(Box::new(std::io::empty()))),
+            writer: Arc::new(Mutex::new(Box::new(std::io::sink()))),
+            master: Arc::new(Mutex::new(None)),
+            stop: mpsc::channel().0,
+            status: mpsc::channel().1,
+            active: active.clone(),
+        },
+    );
+    assert!(sessions.with_active("fixture", || Ok(())).is_ok());
+    active.store(false, Ordering::Release);
+    assert!(sessions
+        .with_active("fixture", || panic!("write for an exited session"))
+        .is_err());
 }
 
 #[cfg(all(test, unix))]

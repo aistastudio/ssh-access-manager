@@ -6,6 +6,7 @@ import "@xterm/xterm/css/xterm.css";
 import { History, Plus, RotateCw, SquareTerminal, X } from "lucide-react";
 import { AccessContext, lockError, sessionPaused } from "../lib/appLock";
 import { Transcript, type CaptureStatus } from "../lib/transcript";
+import { TerminalClipboard, type ClipboardReceiver } from "./TerminalClipboard";
 import { ConnectionHistory } from "./ConnectionHistory";
 import { getLanguage, t } from "../i18n";
 import { defaultAppearance, acquireFont, terminalOptions, themes, type Appearance } from "../lib/terminalAppearance";
@@ -245,6 +246,8 @@ function ConsolePane({ tab, visible, blocked, update, appearance, restart }: {
   update: Tabs["update"];
   appearance: Appearance;
 }) {
+  const { status } = useContext(AccessContext);
+  const clipboard = useRef<ClipboardReceiver>(null);
   const [recordId, setRecordId] = useState<string>();
   const [consent, setConsent] = useState(false);
   const [capture, setCapture] = useState<CaptureStatus>();
@@ -258,15 +261,21 @@ function ConsolePane({ tab, visible, blocked, update, appearance, restart }: {
     const term = new Terminal({
       ...terminalOptions(defaultAppearance),
       logLevel: "off",
+      macOptionClickForcesSelection: true,
       disableStdin: true,
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
-    // Сервер не управляет ссылками, буфером обмена и заголовками вкладок.
-    for (const code of [0, 1, 2, 8, 52]) term.parser.registerOscHandler(code, () => true);
-    term.open(host);
     let disposed = false;
     let id: string | undefined;
+    for (const code of [0, 1, 2, 8]) term.parser.registerOscHandler(code, () => true);
+    // Let xterm assemble OSC across PTY frames. Consume all requests, including
+    // queries, so no other handler can read or respond with clipboard contents.
+    term.parser.registerOscHandler(52, data => {
+      if (id && !disposed) clipboard.current?.(data);
+      return true;
+    });
+    term.open(host);
     let pending = Promise.resolve();
     const encoder = new TextEncoder();
     const stop = () => {
@@ -387,23 +396,24 @@ function ConsolePane({ tab, visible, blocked, update, appearance, restart }: {
   }, [tab, capture]);
   useEffect(() => { if (visible && !blocked && !consent) focus.current(); }, [visible, blocked, consent]);
   return <>
-    {visible && <>
-          <div className="session-meta">
-            <code>{endpoint(tab.profile)}</code>
-            <span role="status">{t(`sessions.${tab.status}` as const)}</span>
-            {recordId && <button className="record-control" data-state={capture ?? "off"}
-              disabled={capture === "saving" || capture === "saved"}
-              onClick={() => capture ? recording.current?.finish() : setConsent(true)}>
-              {t(capture ? `record.${capture}` : live(tab) ? "record.enable" : "record.keep")}
-            </button>}
-            {!live(tab) && restart && (
-              <button onClick={() => restart?.()}>
-                <RotateCw size={14} />{t("sessions.reconnect")}
-              </button>
-            )}
-          </div>
-          {tab.error && <p role="alert" className="terminal-error">{tab.error()}</p>}
-    </>}
+    <div className="session-meta" hidden={!visible}>
+      <code>{endpoint(tab.profile)}</code>
+      <span role="status">{t(`sessions.${tab.status}` as const)}</span>
+      {recordId && tab.status === "running" && !status.locked &&
+        <TerminalClipboard ref={clipboard} id={recordId} active={visible && !blocked && !consent}
+          focusTerminal={() => focus.current()} />}
+      {recordId && <button className="record-control" data-state={capture ?? "off"}
+        disabled={capture === "saving" || capture === "saved"}
+        onClick={() => capture ? recording.current?.finish() : setConsent(true)}>
+        {t(capture ? `record.${capture}` : live(tab) ? "record.enable" : "record.keep")}
+      </button>}
+      {!live(tab) && restart && (
+        <button onClick={() => restart?.()}>
+          <RotateCw size={14} />{t("sessions.reconnect")}
+        </button>
+      )}
+    </div>
+    {visible && tab.error && <p role="alert" className="terminal-error">{tab.error()}</p>}
     {consent && <Modal titleId="record-consent-title">
       <div className="stack">
         <h2 id="record-consent-title">{t(live(tab) ? "record.startTitle" : "record.keep")}</h2>

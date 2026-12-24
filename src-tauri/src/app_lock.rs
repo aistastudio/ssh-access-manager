@@ -257,6 +257,13 @@ impl AppLock {
             self.current().is_ok_and(|s| !s.blocked)
         }
     }
+    pub(crate) fn while_unlocked(&self, work: impl FnOnce() -> Result<()>) -> Result<()> {
+        let s = self.current()?;
+        if s.blocked {
+            return Err(locked());
+        }
+        work()
+    }
     // Keep the reason with the revision so a concurrent status poll cannot
     // turn a manual lock into an immediate biometric prompt.
     fn manual_lock(&self) -> Result<Status> {
@@ -503,9 +510,14 @@ mod tests {
     fn manual_lock_survives_poll_and_blur_only_for_this_lock() {
         let (temp, gate) = fixture();
         gate.change(options(), "", PASSWORD).unwrap();
+        assert!(gate.while_unlocked(|| Ok(())).is_ok());
         let status = gate.manual_lock().unwrap();
         assert!(status.locked && status.manual);
         assert!(!gate.permits("session_write"));
+        assert!(!gate.permits("session_copy_text"));
+        assert!(gate
+            .while_unlocked(|| panic!("clipboard write while locked"))
+            .is_err());
         assert!(gate.current().unwrap().status().unwrap().manual);
         let blur = gate.lock(true).unwrap();
         assert!(blur.manual && blur.revision == status.revision);

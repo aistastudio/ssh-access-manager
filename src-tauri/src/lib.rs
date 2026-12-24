@@ -35,6 +35,7 @@ pub fn run() {
         sessions::session_read,
         sessions::session_write,
         sessions::session_resize,
+        sessions::session_copy_text,
         sessions::session_close,
         history::connection_history,
         history::save_transcript,

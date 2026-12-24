@@ -1,6 +1,18 @@
 #import <AppKit/AppKit.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 
+int ssh_write_clipboard(const unsigned char *bytes, size_t length) {
+    @autoreleasepool {
+        NSString *text = [[NSString alloc] initWithBytes:bytes
+                                                 length:length
+                                               encoding:NSUTF8StringEncoding];
+        if (text == nil) return 0;
+        NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
+        [pasteboard clearContents];
+        return [pasteboard setString:text forType:NSPasteboardTypeString];
+    }
+}
+
 static BOOL touchAvailable(LAContext *context) {
     // Check the 10.13.2 selector directly. @available would require a
     // compiler-rt version helper that the Rust release linker does not supply.

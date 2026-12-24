@@ -1,4 +1,4 @@
-//! Ограниченное чтение буфера и проверка публичной строки для поиска по отпечатку.
+//! Запись выделения терминала и ограниченное чтение открытого ключа для поиска по отпечатку.
 
 #[cfg(not(windows))]
 use std::io::Read;
@@ -18,12 +18,56 @@ use ssh_access_core::keys::{fingerprint_of_blob, looks_like_private_material};
 use zeroize::Zeroizing;
 
 const MAX_BYTES: usize = 16 * 1024;
+const MAX_SESSION_COPY_BYTES: usize = 100 * 1024;
 #[cfg(any(windows, test))]
 const MAX_UTF16_UNITS: usize = MAX_BYTES + 1; // including the terminator
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) fn fingerprint_error() -> CoreError {
     CoreError::invalid("Не удалось получить отпечаток открытого ключа из буфера обмена")
+}
+
+pub(crate) fn session_copy_error() -> CoreError {
+    CoreError::io("Не удалось записать текст в буфер обмена.")
+}
+
+pub(crate) fn validate_session_text(text: &str) -> Result<()> {
+    if text.is_empty()
+        || text.len() > MAX_SESSION_COPY_BYTES
+        || text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+    {
+        return Err(CoreError::invalid(
+            "Недопустимый текст для копирования из терминала.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn write_session_text(window: &tauri::WebviewWindow, text: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn ssh_write_clipboard(bytes: *const u8, len: usize) -> i32;
+        }
+        let _ = window;
+        // SAFETY: the string stays valid through the synchronous AppKit write.
+        if unsafe { ssh_write_clipboard(text.as_ptr(), text.len()) } == 1 {
+            return Ok(());
+        }
+        Err(session_copy_error())
+    }
+    #[cfg(windows)]
+    {
+        let hwnd = window.hwnd().map_err(|_| session_copy_error())?;
+        windows_clipboard::write_unicode_text(hwnd, text)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (window, text);
+        Err(session_copy_error())
+    }
 }
 
 #[cfg(not(windows))]
@@ -159,12 +203,36 @@ unsafe fn read_clipboard_utf16(pointer: *const u16, capacity: usize) -> Option<Z
     None
 }
 
+#[cfg(any(windows, test))]
+fn session_clipboard_utf16(text: &str) -> Zeroizing<Vec<u16>> {
+    // CF_UNICODETEXT uses CRLF, including when tmux sends Unix line endings.
+    let mut units = Zeroizing::new(Vec::with_capacity(text.len() + 1));
+    for unit in text.encode_utf16() {
+        if unit == 10 && units.last() != Some(&13) {
+            units.push(13);
+        }
+        units.push(unit);
+    }
+    units.push(0);
+    units
+}
+
+#[test]
+fn session_copy_windows_line_endings() {
+    let units = session_clipboard_utf16("текст\n🔑\r\n\n");
+    assert_eq!(String::from_utf16(&units).unwrap(), "текст\r\n🔑\r\n\r\n\0");
+}
+
 #[cfg(windows)]
 mod windows_clipboard {
     use super::*;
-    use windows::Win32::Foundation::HGLOBAL;
-    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+    };
     use windows::Win32::System::Ole::CF_UNICODETEXT;
 
     struct ClipboardGuard;
@@ -183,6 +251,44 @@ mod windows_clipboard {
             // SAFETY: this guard owns a successful lock, not the allocation.
             let _ = unsafe { GlobalUnlock(self.0) };
         }
+    }
+
+    struct OwnedGlobal(HGLOBAL);
+
+    impl Drop for OwnedGlobal {
+        fn drop(&mut self) {
+            // SAFETY: the guard owns this unlocked allocation.
+            let _ = unsafe { GlobalFree(Some(self.0)) };
+        }
+    }
+
+    pub(super) fn write_unicode_text(owner: HWND, text: &str) -> Result<()> {
+        let units = session_clipboard_utf16(text);
+        // SAFETY: at most two units per validated input byte plus a terminator.
+        let memory = OwnedGlobal(
+            unsafe { GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(units.as_slice())) }
+                .map_err(|_| session_copy_error())?,
+        );
+        {
+            // SAFETY: this is our own movable global memory allocation.
+            let pointer = unsafe { GlobalLock(memory.0) }.cast::<u16>();
+            if pointer.is_null() {
+                return Err(session_copy_error());
+            }
+            let _lock = GlobalLockGuard(memory.0);
+            // SAFETY: the locked allocation has space for all units and does not overlap them.
+            unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), pointer, units.len()) };
+        }
+        // SAFETY: owner is the invoking native window and access stays on this thread.
+        unsafe { OpenClipboard(Some(owner)) }.map_err(|_| session_copy_error())?;
+        let _clipboard = ClipboardGuard;
+        // SAFETY: the clipboard is open and the window can take ownership.
+        unsafe { EmptyClipboard() }.map_err(|_| session_copy_error())?;
+        // SAFETY: the handle contains unlocked, movable, NUL-terminated UTF-16.
+        unsafe { SetClipboardData(CF_UNICODETEXT.0.into(), Some(HANDLE(memory.0 .0))) }
+            .map_err(|_| session_copy_error())?;
+        std::mem::forget(memory); // SetClipboardData owns the allocation after success.
+        Ok(())
     }
 
     pub(super) fn read_unicode_text() -> Result<Zeroizing<String>> {
@@ -329,6 +435,21 @@ fn validate_point(rest: &mut &[u8], curve: &[u8], size: usize) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_copy_limits_utf8_bytes_and_rejects_control_codes() {
+        assert!(validate_session_text("строка 🔑\t123\r\n").is_ok());
+        assert!(validate_session_text("").is_err());
+        for control in ('\u{0}'..='\u{1f}').chain('\u{7f}'..='\u{9f}') {
+            assert_eq!(
+                validate_session_text(&format!("a{control}b")).is_ok(),
+                matches!(control, '\r' | '\n' | '\t')
+            );
+        }
+        let at_limit = "я".repeat(MAX_SESSION_COPY_BYTES / 2);
+        assert!(validate_session_text(&at_limit).is_ok());
+        assert!(validate_session_text(&format!("{at_limit}a")).is_err());
+    }
 
     const PUB: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAtthU98dH0yid1PItThpX9LT2rWpKCMT18RgFTnV2g2";

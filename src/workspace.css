@@ -3236,3 +3236,25 @@ details[open] > summary svg:last-child {
   padding: 5px 8px;
   cursor: pointer;
 }
+
+.session-meta[hidden] { display: none; }
+.session-meta { position: relative; }
+.session-meta .clipboard-grant { gap: 4px; white-space: nowrap; }
+.clipboard-request, .clipboard-notice {
+  position: absolute;
+  z-index: 4;
+  inset-block-start: calc(100% + 8px);
+  inset-inline-end: 8px;
+  max-width: calc(100% - 16px);
+  background: var(--surface);
+  color: var(--foreground);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 4px 18px #0002;
+  padding: 8px 12px;
+}
+.clipboard-notice { pointer-events: none; }
+.clipboard-request { width: 410px; padding: 14px; font-size: 13px; }
+.clipboard-request p { margin-block: 4px 12px; color: var(--muted-foreground); }
+.clipboard-request .btn { color: var(--foreground); }
+.clipboard-request .btn.primary { color: var(--accent-foreground); }
