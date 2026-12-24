@@ -29,6 +29,7 @@ const fs = require("fs");
         if (!keepStorage) {
           localStorage.removeItem("ssh-access.workspace-page.v1");
           localStorage.removeItem("ssh-access.workspace-tabs.v1");
+          localStorage.removeItem("ssh-access.sidebar-collapsed.v1");
         }
         window.delayProfiles = mode === "restoreDelayed";
         window.profilesError = mode === "restoreError";
@@ -5549,6 +5550,67 @@ const fs = require("fs");
       await noOverflow();
     }
     console.log("PASS automatic Touch ID on startup and foreground unlock, no prompt loop or overlap, manual retry, fallback, sessions and settings");
+    // Compact navigation must resize the PTY without replacing any session.
+    {
+      await p.setViewportSize({width:1440,height:800});
+      await boot();
+      await exact("Открыть в приложении").click();
+      const pane = p.locator(".session-screen:visible");
+      await pane.getByText(/welcome session-1/).first().waitFor();
+      await exact("Новая вкладка").click();
+      await pane.getByText(/welcome session-2/).first().waitFor();
+      const rail = p.locator(".rail");
+      const collapse = exact("Свернуть боковую панель");
+      const expand = exact("Развернуть боковую панель");
+      const compactLayout = async (label) => {
+        await noOverflow();
+        const bounds = await pane.boundingBox();
+        assert(bounds.y <= 42 && bounds.height > p.viewportSize().height - 44);
+        const tools = await p.locator(".session-tools").boundingBox();
+        assert(tools.x + tools.width <= p.viewportSize().width + 1);
+        assert.equal(await rail.evaluate(el => el.scrollWidth <= el.clientWidth),true);
+        if (process.env.UX_SCREEN) await p.screenshot({path:process.env.UX_SCREEN + "/terminal-"+label+".png"});
+      };
+      await compactLayout("expanded");
+      const cols = (await last("session_open")).cols;
+      await collapse.click();
+      await p.waitForFunction(cols => calls.some(([cmd,a]) => cmd === "session_resize" && a.id === "session-2" && a.cols > cols),cols);
+      await p.keyboard.type("x");
+      await p.waitForFunction(() => calls.some(([cmd,a]) => cmd === "session_write" && a.id === "session-2" && a.data[0] === 120));
+      assert((await rail.boundingBox()).width <= 70);
+      assert.equal(await expand.getAttribute("aria-expanded"),"false");
+      await rail.getByRole("button",{name:"Терминалы"}).waitFor();
+      await compactLayout("collapsed");
+      await p.setViewportSize({width:720,height:480});
+      await compactLayout("small");
+      await p.evaluate(()=>finishSession("session-2",0));
+      await exact("Подключиться снова").waitFor();
+      await compactLayout("ended");
+      await p.setViewportSize({width:1200,height:800});
+      await expand.waitFor();
+      assert.equal(await p.evaluate(()=>calls.filter(([cmd])=>cmd==="session_open").length),2);
+      assert.equal(await last("session_close"),undefined);
+      await boot("normal",true);
+      await expand.waitFor();
+      await exact("Подключиться").waitFor();
+      assert.equal(await last("session_open"),undefined);
+      await expand.click();
+      assert((await rail.boundingBox()).width > 160);
+      await boot("normal",true);
+      await collapse.waitFor();
+      assert.equal(await collapse.getAttribute("aria-expanded"),"true");
+      await p.setViewportSize({width:720,height:480});
+      for (let n = 3; n <= 6; n++) await exact("Новая вкладка").click();
+      const tabPicker = p.getByRole("combobox",{name:"SSH-сеансы"});
+      await tabPicker.selectOption("3");
+      await pane.getByText(/welcome session-1/).first().waitFor();
+      assert.equal(await pane.getAttribute("id"),"panel-3");
+      await compactLayout("overflow");
+      await p.setViewportSize({width:1600,height:800});
+      await tabPicker.waitFor({state:"hidden"});
+      console.log("PASS sidebar toggle, persisted width, live SSH resize, single-row controls and narrow layout");
+    }
+
     // OSC 52 from tmux is write-only. Never pass a request through to the shell.
     await p.setViewportSize({width:1200,height:800});
     await boot("passwordOnly");

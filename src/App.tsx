@@ -9,6 +9,8 @@ import {
   SquareTerminal,
   Settings,
   Monitor,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   RefreshCw,
   Presentation,
@@ -39,7 +41,7 @@ import { t, type MessageKey } from "./i18n";
 import { listProfiles, type ServerProfile } from "./lib/connect";
 import { fallbackDataset } from "./lib/demo";
 import { isDesktop } from "./lib/keys";
-import { readWorkspacePage, saveWorkspacePage } from "./lib/workspaceState";
+import { readCollapsedSidebar, readWorkspacePage, saveCollapsedSidebar, saveWorkspacePage } from "./lib/workspaceState";
 
 const sections = [
   ["servers", Server],
@@ -80,6 +82,8 @@ export default function App() {
   const desktop = isDesktop();
   const access = useContext(AccessContext);
   const [demo, setDemo] = useState(!desktop);
+  const [collapsed, setCollapsed] = useState(readCollapsedSidebar);
+  const sidebarAction = t(collapsed ? "nav.expand" : "nav.collapse");
   const operation = useAgentTask(demo || access.status.locked);
   const [catalog, setCatalog] = useState<TerminalCatalog>();
   const chosen = catalog?.apps.find((app) => app.id === catalog.selected && app.selectable);
@@ -223,13 +227,25 @@ export default function App() {
   }
   const keys = page === "keys" || page === "agent";
   return (
-    <div className="workspace">
+    <div className="workspace" data-collapsed={collapsed}>
       <aside className="rail">
         <div className="brand">
           <AppMark />
           <span>SSH Access</span>
+          <button type="button" className="rail-toggle" aria-label={sidebarAction} title={sidebarAction}
+            aria-expanded={!collapsed} aria-controls="workspace-nav"
+            onMouseDown={event => {
+              // Keep typing in the active terminal after resizing the sidebar.
+              if (document.activeElement?.closest(".session-screen")) event.preventDefault();
+            }}
+            onClick={() => {
+              setCollapsed(!collapsed);
+              saveCollapsedSidebar(!collapsed);
+            }}>
+            {collapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+          </button>
         </div>
-        <nav aria-label={t("app.title")}>
+        <nav id="workspace-nav" aria-label={t("app.title")}>
           {sections.map(([key, Icon]) => demo && (key === "sessions" || key === "history") ? null : (
             <button
               key={key}

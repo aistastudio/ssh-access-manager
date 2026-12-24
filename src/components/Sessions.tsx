@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
-import { History, Plus, RotateCw, SquareTerminal, X } from "lucide-react";
+import { ChevronDown, CircleDot, History, Plus, RotateCw, SquareTerminal, X } from "lucide-react";
 import { AccessContext, lockError, sessionPaused } from "../lib/appLock";
 import { Transcript, type CaptureStatus } from "../lib/transcript";
 import { TerminalClipboard, type ClipboardReceiver } from "./TerminalClipboard";
@@ -116,11 +116,47 @@ export function Sessions({ model, profiles, visible, onServers, mac, appearance,
   const selected = available.find((p) => p.id === chosen) ?? available[0];
   const reconnect = available.find((p) => p.id === current?.profile.id);
   const strip = useRef<HTMLDivElement>(null);
+  const [overflow, setOverflow] = useState(false);
 
   useEffect(() => {
     if (!visible) setHistory(false);
-    if (visible && !history) strip.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [visible, active, history]);
+    const list = strip.current;
+    if (!visible || history || !list) return;
+    const reveal = () => {
+      // Measure against the full row slot, including any overflow button.
+      setOverflow(list.scrollWidth > list.parentElement!.clientWidth);
+      list.querySelector('[data-active="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    };
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [visible, active, history, tabs.length]);
+
+  const tools = (
+    <header className="session-tools">
+      {!current && <h1>{t("nav.sessions")}</h1>}
+      <button className={current ? "icon-btn" : "btn"} onClick={() => setHistory(true)}
+        aria-label={t("sessions.history")} title={t("sessions.history")}>
+        <History size={16} />{!current && t("sessions.history")}
+      </button>
+      {selected ? (
+        <div className="session-launch">
+          <select className="control" aria-label={t("sessions.pick")} value={selected.id}
+            title={t("sessions.pick") + " · " + endpoint(selected)}
+            onChange={(e) => setChosen(e.target.value)}>
+            {available.map((p) => (
+              <option key={p.id} value={p.id}>{p.name} · {endpoint(p)}</option>
+            ))}
+          </select>
+          <button className="btn primary" disabled={full || !restored || profilesLoading || !!profilesError}
+            aria-label={t("sessions.add")} title={t("sessions.add") + " · " + endpoint(selected)} onClick={() => open(selected)}>
+            <Plus size={16} />{!current && t("sessions.add")}
+          </button>
+        </div>
+      ) : <button className="btn" onClick={onServers}>{t("nav.servers")}</button>}
+    </header>
+  );
 
   return <>
     {visible && history && <ConnectionHistory terminals={{
@@ -129,55 +165,46 @@ export function Sessions({ model, profiles, visible, onServers, mac, appearance,
       onOpen: (profile) => { open(profile); setHistory(false); },
     }} />}
     <section className="sessions" hidden={!visible || history} aria-label={t("nav.sessions")}>
-      <header className="row-between">
-        <div className="actions">
-          <h1>{t("nav.sessions")}</h1>
-          <button className="btn" onClick={() => setHistory(true)}>
-            <History size={15} />{t("sessions.history")}
-          </button>
-        </div>
-        {selected ? (
-          <div className="actions">
-            <select className="control" aria-label={t("sessions.pick")} value={selected.id}
-              onChange={(e) => setChosen(e.target.value)}>
-              {available.map((p) => (
-                <option key={p.id} value={p.id}>{p.name} · {endpoint(p)}</option>
-              ))}
-            </select>
-            <button className="btn primary" disabled={full || !restored || profilesLoading || !!profilesError} onClick={() => open(selected)}>
-              <Plus size={16} />{t("sessions.add")}
-            </button>
-          </div>
-        ) : <button className="btn" onClick={onServers}>{t("nav.servers")}</button>}
-      </header>
+      {!current && tools}
       {full && <p className="feedback" role="status">{t("sessions.limit")}</p>}
       {profilesError && <p role="alert" className="feedback error">{profilesError} <button className="link" disabled={profilesLoading} onClick={retryProfiles}>{t("state.retry")}</button></p>}
       {!restored ? (!profilesError && <p className="feedback" role="status">{t("state.loading")}</p>) : current ? (
         <div className="terminal-frame">
-          <div className="tab-strip" ref={strip} role="tablist" aria-label={t("sessions.list")}>
-            {tabs.map((tab, index) => (
-              <div className="session-tab" key={tab.key} data-active={active === tab.key}>
-                <button role="tab" id={"tab-" + tab.key} aria-controls={"panel-" + tab.key}
-                  aria-selected={active === tab.key} tabIndex={active === tab.key ? 0 : -1}
-                  onClick={() => select(tab.key)}
-                  onKeyDown={(e) => {
-                    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-                    e.preventDefault();
-                    const next = tabs[(index + (e.key === "ArrowLeft" ? -1 : 1) + tabs.length) % tabs.length];
-                    select(next.key);
-                    document.getElementById("tab-" + next.key)?.focus();
-                  }} title={endpoint(tab.profile)}>
-                  <i data-state={tab.status} />
-                  <span>{tab.profile.alias}</span>
-                  <small>#{tab.key}</small>
-                </button>
-                <button className="close-tab" aria-label={t("sessions.close") + " " + tab.profile.alias + " #" + tab.key}
-                  onClick={() => live(tab) ? setConfirm(tab.key) : close(tab.key)}>
-                  <X size={15} />
-                </button>
-              </div>
-            ))}
+          <div className="session-tabs">
+            <div className="tab-strip" ref={strip} role="tablist" aria-label={t("sessions.list")}>
+              {tabs.map((tab, index) => (
+                <div className="session-tab" key={tab.key} data-active={active === tab.key}>
+                  <button role="tab" id={"tab-" + tab.key} aria-controls={"panel-" + tab.key}
+                    aria-selected={active === tab.key} tabIndex={active === tab.key ? 0 : -1}
+                    onClick={() => select(tab.key)}
+                    onKeyDown={(e) => {
+                      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+                      e.preventDefault();
+                      const next = tabs[(index + (e.key === "ArrowLeft" ? -1 : 1) + tabs.length) % tabs.length];
+                      select(next.key);
+                      document.getElementById("tab-" + next.key)?.focus();
+                    }} title={endpoint(tab.profile) + " · " + t(`sessions.${tab.status}` as const)}>
+                    <i data-state={tab.status} />
+                    <span>{tab.profile.alias}</span>
+                    <small>#{tab.key}</small>
+                  </button>
+                  <button className="close-tab" aria-label={t("sessions.close") + " " + tab.profile.alias + " #" + tab.key}
+                    onClick={() => live(tab) ? setConfirm(tab.key) : close(tab.key)}>
+                    <X size={15} />
+                  </button>
+                </div>
+              ))}
+            </div>
+            {overflow && <label className="tab-picker" title={t("sessions.list")}>
+              <ChevronDown size={16} aria-hidden="true" />
+              <select aria-label={t("sessions.list")} value={active} onChange={event => select(Number(event.target.value))}>
+                {tabs.map(tab => <option key={tab.key} value={tab.key}>
+                  {tab.profile.alias} #{tab.key} · {endpoint(tab.profile)}
+                </option>)}
+              </select>
+            </label>}
           </div>
+          {tools}
           {tabs.map((tab) => (
             tab.status === "paused" ? (
               <PausedPane key={tab.key} tab={tab} visible={visible && !history && active === tab.key}
@@ -395,21 +422,22 @@ function ConsolePane({ tab, visible, blocked, update, appearance, restart }: {
     if (!live(tab) && capture === "recording") recording.current?.finish();
   }, [tab, capture]);
   useEffect(() => { if (visible && !blocked && !consent) focus.current(); }, [visible, blocked, consent]);
+  const recordLabel = t(capture ? `record.${capture}` : live(tab) ? "record.enable" : "record.keep");
   return <>
     <div className="session-meta" hidden={!visible}>
-      <code>{endpoint(tab.profile)}</code>
-      <span role="status">{t(`sessions.${tab.status}` as const)}</span>
+      <code title={endpoint(tab.profile)}>{endpoint(tab.profile)}</code>
+      <span role="status" className={tab.status === "running" ? "sr-only" : undefined}>{t(`sessions.${tab.status}` as const)}</span>
       {recordId && tab.status === "running" && !status.locked &&
         <TerminalClipboard ref={clipboard} id={recordId} active={visible && !blocked && !consent}
           focusTerminal={() => focus.current()} />}
-      {recordId && <button className="record-control" data-state={capture ?? "off"}
+      {recordId && <button className="record-control" aria-label={recordLabel} title={recordLabel} data-state={capture ?? "off"}
         disabled={capture === "saving" || capture === "saved"}
         onClick={() => capture ? recording.current?.finish() : setConsent(true)}>
-        {t(capture ? `record.${capture}` : live(tab) ? "record.enable" : "record.keep")}
+        <CircleDot size={16} /><span>{recordLabel}</span>
       </button>}
       {!live(tab) && restart && (
-        <button onClick={() => restart?.()}>
-          <RotateCw size={14} />{t("sessions.reconnect")}
+        <button className="session-reconnect" aria-label={t("sessions.reconnect")} title={t("sessions.reconnect")} onClick={restart}>
+          <RotateCw size={14} /><span>{t("sessions.reconnect")}</span>
         </button>
       )}
     </div>

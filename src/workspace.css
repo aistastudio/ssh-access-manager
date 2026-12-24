@@ -301,9 +301,10 @@ pre {
   padding: 0 13px;
 }
 .brand {
-  padding-inline: 9px;
-  gap: 10px;
-  font-size: 18px;
+  padding-inline: 6px 0;
+  gap: 8px;
+  white-space: nowrap;
+  font-size: 17px;
   font-weight: 650;
   letter-spacing: -0.5px;
 }
@@ -335,6 +336,27 @@ pre {
 .rail button:hover:not(:disabled) {
   background: var(--rail-hover);
   color: var(--foreground);
+}
+.rail .rail-toggle {
+  margin-left: auto;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  justify-content: center;
+}
+.workspace[data-collapsed="true"] {
+  grid-template-columns: 58px minmax(0, 1fr);
+}
+.workspace[data-collapsed="true"] .rail { padding-inline: 8px; }
+.workspace[data-collapsed="true"] .rail :is(span, small) { display: none; }
+.workspace[data-collapsed="true"] :is(.brand, .rail button, .device) {
+  justify-content: center;
+  padding-inline: 0;
+}
+@media (min-width: 1120px) {
+  .workspace[data-collapsed="true"] .brand .app-mark { display: none; }
+  .workspace[data-collapsed="true"] .rail-toggle { margin: 0; width: 100%; }
+  .workspace[data-collapsed="true"] .rail { padding-top: 5px; gap: 16px; }
 }
 .rail button[aria-current] {
   background: var(--rail-active);
@@ -953,11 +975,12 @@ details[open] > summary svg:last-child {
   background: var(--surface);
 }
 @media (max-width: 1119px) {
+  .rail .rail-toggle { display: none; }
   .workspace {
-    grid-template-columns: 70px minmax(0, 1fr);
+    grid-template-columns: 58px minmax(0, 1fr);
   }
   .rail {
-    padding-inline: 10px;
+    padding-inline: 8px;
   }
   .rail :is(span, small) {
     display: none;
@@ -1148,10 +1171,13 @@ details[open] > summary svg:last-child {
   gap: 16px;
   padding: 22px;
 }
-.sessions header .actions {
-  min-width: 0;
-  flex-wrap: nowrap;
+.sessions:has(.terminal-frame):not([hidden]) { gap: 0; padding: 0; }
+.session-tools, .session-launch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
+.session-launch { margin-inline-start: auto; }
 .sessions select {
   max-width: min(36vw, 380px);
   height: 34px;
@@ -1174,24 +1200,69 @@ details[open] > summary svg:last-child {
 .sessions-empty p { max-width: 430px; }
 .terminal-frame {
   flex: 1;
-  display: flex;
-  flex-direction: column;
+  position: relative;
+  display: grid;
+  grid-template-areas: "tabs meta tools" "error error error" "screen screen screen";
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-rows: 40px auto minmax(0, 1fr);
   min-height: 0;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  background: var(--rail);
   overflow: hidden;
   color: var(--foreground);
 }
+.terminal-frame .session-tools {
+  grid-area: tools;
+  gap: 6px;
+  padding-right: 8px;
+}
+.terminal-frame .session-launch { gap: 0; }
+.terminal-frame .session-launch select {
+  width: clamp(150px, 17vw, 260px);
+  font-size: 12px;
+  padding: 0 6px;
+  height: 28px;
+  border-color: var(--border);
+  border-radius: 5px 0 0 5px;
+  text-overflow: ellipsis;
+}
+.terminal-frame .session-launch .btn {
+  height: 28px;
+  width: 30px;
+  padding: 0;
+  border-radius: 0 5px 5px 0;
+}
+.session-tabs {
+  grid-area: tabs;
+  min-width: 0;
+  display: flex;
+}
+.tab-picker {
+  position: relative;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  color: var(--muted-foreground);
+  border-left: 1px solid var(--border);
+}
+.tab-picker:hover { background: var(--rail-hover); }
+.tab-picker:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
+.tab-picker select {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
+}
 .tab-strip {
+  flex: 1;
   display: flex;
   align-items: stretch;
   overflow-x: auto;
-  background: var(--muted);
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
-  scrollbar-width: thin;
+  scrollbar-width: none;
 }
+.tab-strip::-webkit-scrollbar { display: none; }
 .session-tab,
 .session-tab button,
 .session-meta,
@@ -1201,8 +1272,8 @@ details[open] > summary svg:last-child {
   gap: 8px;
 }
 .session-tab {
+  flex: none;
   padding: 0 7px 0 12px;
-  height: 38px;
   border-right: 1px solid var(--border);
   color: var(--muted-foreground);
   font-size: 13px;
@@ -1234,18 +1305,37 @@ details[open] > summary svg:last-child {
 .close-tab { border-radius: 5px; padding: 5px; }
 .close-tab:hover { background: var(--rail-hover); }
 .session-meta {
-  padding: 8px 14px;
-  gap: 12px;
+  grid-area: meta;
+  padding-inline: 8px 0;
+  gap: 4px;
   color: var(--muted-foreground);
   font-size: 12px;
-  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
 }
+.session-meta[hidden] { display: none; }
+.session-meta .sr-only {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+.session-meta > span[role="status"] { margin-right: 6px; }
 .session-meta code {
-  color: var(--foreground);
-  max-width: none;
-  flex: 1;
+  max-width: min(20vw, 300px);
+  margin-right: 8px;
 }
-.session-meta button { color: var(--accent); }
+.session-meta:has(.session-reconnect, .clipboard-grant) code { display: none; }
+.session-meta > button {
+  height: 30px;
+  padding: 0 7px;
+  gap: 5px;
+  border-radius: 5px;
+  color: var(--accent);
+}
+.session-meta .record-control[data-state="off"] { color: var(--muted-foreground); }
+.session-meta > button:hover:not(:disabled), .terminal-frame .icon-btn:hover { background: var(--rail-hover); }
+.session-meta .clipboard-grant { gap: 4px; }
 .session-meta .record-control[data-state="recording"],
 .session-meta .record-control[data-state="error"] { color: var(--danger); }
 .modal:has(.transcript-view) { width: min(940px, calc(100vw - 42px)); }
@@ -1256,12 +1346,12 @@ details[open] > summary svg:last-child {
 }
 .transcript-view .link { color: var(--danger); }
 .terminal-history .view-record { display: block; margin-bottom: 8px; }
-.terminal-error { padding: 10px 16px; color: var(--danger); overflow-wrap: anywhere; }
+.terminal-error { grid-area: error; padding: 8px 12px; color: var(--danger); overflow-wrap: anywhere; }
 .session-screen {
-  flex: 1;
+  grid-area: screen;
   min-height: 0;
   min-width: 0;
-  padding: 14px 6px 12px 16px;
+  padding: 9px 6px 12px 12px;
   overflow: hidden;
   text-align: left;
 }
@@ -1283,6 +1373,15 @@ details[open] > summary svg:last-child {
 @media (max-width: 830px) {
   .sessions:not([hidden]) { padding: 14px; gap: 12px; }
   .sessions select { max-width: 32vw; }
+}
+@media (max-width: 1250px) {
+  .session-meta code { display: none; }
+  .session-meta .record-control[data-state="off"] span { display: none; }
+}
+@media (max-width: 930px) {
+  .session-meta :is(.record-control, .session-reconnect) span { display: none; }
+  .terminal-frame .session-launch select { width: 128px; }
+  .session-tab span { max-width: 120px; }
 }
 
 /* Настройки терминалов */
@@ -3237,14 +3336,12 @@ details[open] > summary svg:last-child {
   cursor: pointer;
 }
 
-.session-meta[hidden] { display: none; }
-.session-meta { position: relative; }
-.session-meta .clipboard-grant { gap: 4px; white-space: nowrap; }
 .clipboard-request, .clipboard-notice {
   position: absolute;
   z-index: 4;
-  inset-block-start: calc(100% + 8px);
+  inset-block-start: 48px;
   inset-inline-end: 8px;
+  white-space: normal;
   max-width: calc(100% - 16px);
   background: var(--surface);
   color: var(--foreground);

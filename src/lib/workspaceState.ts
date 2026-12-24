@@ -1,5 +1,17 @@
 const pageKey = "ssh-access.workspace-page.v1";
 const tabsKey = "ssh-access.workspace-tabs.v1";
+const railKey = "ssh-access.sidebar-collapsed.v1";
+
+export function readCollapsedSidebar() {
+  try { return localStorage.getItem(railKey) === "1"; } catch { return false; }
+}
+
+export function saveCollapsedSidebar(collapsed: boolean) {
+  try {
+    if (collapsed) localStorage.setItem(railKey, "1");
+    else localStorage.removeItem(railKey);
+  } catch { /* Storage is optional. */ }
+}
 
 export const workspacePages = ["servers", "starred", "access", "sessions", "history", "keys", "agent"] as const;
 export type WorkspacePage = (typeof workspacePages)[number];

@@ -251,6 +251,8 @@
   "install.apply": "Install",
   "install.open": "Install your key",
   "server.demoNotice": "Demo entry: server actions are unavailable.",
+  "nav.collapse": "Collapse sidebar",
+  "nav.expand": "Expand sidebar",
   "nav.servers": "Servers",
   "nav.starred": "Favorites",
   "nav.sessions": "Terminals",
