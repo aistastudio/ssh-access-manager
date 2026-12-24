@@ -376,6 +376,8 @@ const fs = require("fs");
               return {...protection};
             }
             calls.push([cmd, args]);
+            if (cmd === "session_secret_saved") return mode === "savedLogin" && !window.forgotLogin;
+            if (cmd === "forget_session_secret") { window.forgotLogin = true; return; }
             if (cmd === "read_clipboard_fingerprint") {
               const error = { code: "InvalidInput", message: "secret clipboard IPC detail" };
               if (window.delayClipboardFingerprint) return new Promise((resolve, reject) => {
@@ -5552,6 +5554,16 @@ const fs = require("fs");
       await noOverflow();
     }
     console.log("PASS automatic Touch ID on startup and foreground unlock, no prompt loop or overlap, manual retry, fallback, sessions and settings");
+    // Login storage exposes only a presence flag and deletion to the renderer.
+    await p.setViewportSize({width:1200,height:800});
+    await boot("savedLogin");
+    await exact("Забыть парольную фразу ключа").click();
+    await p.getByText("Сохранённые данные входа удалены с этого устройства.").waitFor();
+    assert.equal(await exact("Забыть парольную фразу ключа").count(),0);
+    assert.deepEqual(await last("forget_session_secret"),{shown:await p.evaluate(()=>mocks.list_profiles[0])});
+    assert.equal(await last("session_open"),undefined);
+    console.log("PASS forget per-profile SSH login without reading the secret or opening SSH");
+
     // Server picker: recent launches, search, keyboard and light dismiss.
     {
       await p.setViewportSize({width:1320,height:650});

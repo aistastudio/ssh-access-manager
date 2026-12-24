@@ -67,6 +67,7 @@ The report separates **password sign-in** from **access with the profile key onl
 
 ## Local data
 
+- In a built-in macOS tab, select **Remember for this profile** to reuse an SSH password or key passphrase. The app encrypts it locally with a Keychain-protected key. Forget it from the server card. Verification codes stay manual.
 - The connection log includes addresses, usernames and timestamps. Recording terminal text is **off by default**. Visible commands and output may contain secrets.
 - The app lock protects access through the interface. External terminal windows and files remain under operating system controls.
 - Review exported files before sharing. Even a masked report can describe your infrastructure. See [SECURITY.md](SECURITY.md) for private reporting guidance.

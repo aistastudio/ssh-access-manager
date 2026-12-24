@@ -64,8 +64,8 @@ fn size(cols: u16, rows: u16) -> Result<PtySize> {
     })
 }
 
-fn ssh_command(profile: &ServerProfile) -> Result<CommandBuilder> {
-    let args = connect::ssh_args(profile, None)?;
+fn ssh_command(profile: &ServerProfile) -> Result<(CommandBuilder, Option<String>)> {
+    let (args, fingerprint) = connect::ssh_args_with_identity(profile, None)?;
     #[cfg(windows)]
     let mut cmd = CommandBuilder::new(ssh_access_core::sshkeygen::windows_openssh("ssh.exe")?);
     #[cfg(not(windows))]
@@ -100,57 +100,27 @@ fn ssh_command(profile: &ServerProfile) -> Result<CommandBuilder> {
         }
         cmd.args(["-o", "BatchMode=yes"]);
     }
+    #[cfg(target_os = "macos")]
+    if profile.identity_path.is_none() {
+        cmd.args([
+            "-o",
+            "PreferredAuthentications=password,keyboard-interactive",
+        ]);
+    }
     cmd.args(args);
-    Ok(cmd)
+    Ok((cmd, fingerprint))
 }
 
-// Пароли и фразы ключей запрашивает OpenSSH через нативный диалог.
-// Сценарий постоянный, без данных сервера, пароля и текста удалённого приглашения.
 #[cfg(target_os = "macos")]
-fn askpass(
-    cmd: &mut CommandBuilder,
-    profile: &ServerProfile,
-    english: bool,
-) -> Result<tempfile::TempDir> {
-    use ssh_access_core::guard;
-    let dir = tempfile::tempdir().map_err(pty_error)?;
-    guard::set_mode(dir.path(), 0o700)?;
-    let path = dir.path().join("askpass");
-    std::fs::write(&path, r#"#!/usr/bin/osascript
-on run argv
-    set targetName to system attribute "SSH_ACCESS_ENDPOINT"
-    if (system attribute "SSH_ACCESS_LANGUAGE") is "en" then
-        set question to "Password or verification code"
-        if (count of argv) > 0 and item 1 of argv starts with "Enter passphrase" then set question to "Key passphrase"
-        set cancelLabel to "Cancel"
-        set signInLabel to "Sign in"
-    else
-        set question to "Пароль или код подтверждения"
-        if (count of argv) > 0 and item 1 of argv starts with "Enter passphrase" then set question to "Парольная фраза ключа"
-        set cancelLabel to "Отмена"
-        set signInLabel to "Войти"
-    end if
-    set answer to display dialog (targetName & return & question) with title "SSH Access Manager" default answer "" with hidden answer buttons {cancelLabel, signInLabel} default button 2 cancel button 1 giving up after 120
-    if gave up of answer then error number -128
-    return text returned of answer
-end run
-"#).map_err(pty_error)?;
-    guard::set_mode(&path, 0o700)?;
-    cmd.env("SSH_ASKPASS", path);
-    cmd.env("SSH_ASKPASS_REQUIRE", "force");
-    cmd.env("SSH_ACCESS_LANGUAGE", if english { "en" } else { "ru" });
-    cmd.env(
-        "SSH_ACCESS_ENDPOINT",
-        format!("{}@{}:{}", profile.user, profile.host, profile.port),
-    );
-    Ok(dir)
-}
+type Helper = crate::askpass::Broker;
+#[cfg(not(target_os = "macos"))]
+type Helper = ();
 
 impl Session {
     fn launch(
         cmd: CommandBuilder,
         size: PtySize,
-        _helper: Option<tempfile::TempDir>,
+        _helper: Option<Helper>,
         mut attempt: Attempt,
     ) -> Result<Self> {
         let (reader, writer, child, master) = attempt.check((|| {
@@ -169,6 +139,11 @@ impl Session {
         let (finished, status) = mpsc::channel();
         let active = Arc::new(AtomicBool::new(true));
         let child_active = active.clone();
+        #[cfg(target_os = "macos")]
+        if let (Some(broker), Some(pid)) = (_helper, child.process_id()) {
+            let running = active.clone();
+            std::thread::spawn(move || broker.serve(pid, running));
+        }
         // Единственный владелец процесса ждёт его завершения и освобождает
         // ConPTY даже при заблокированном чтении или закрытии окна.
         std::thread::spawn(move || {
@@ -177,7 +152,6 @@ impl Session {
             if let Ok(mut guard) = handle.lock() {
                 guard.take();
             }
-            drop(_helper);
         });
         Ok(Self {
             reader,
@@ -233,9 +207,15 @@ fn supervise(
 }
 
 impl Sessions {
-    fn open(&self, shown: &ServerProfile, size: PtySize, english: bool) -> Result<String> {
+    fn open(
+        &self,
+        shown: &ServerProfile,
+        size: PtySize,
+        english: bool,
+        window: Option<&tauri::WebviewWindow>,
+    ) -> Result<String> {
         #[cfg(not(target_os = "macos"))]
-        let _ = english;
+        let _ = (english, window);
         let mut attempt = Attempt::profile(Kind::Embedded, shown)?;
         let (mut store, cmd, helper) = attempt.check((|| {
             let generation = self.0.lock().map_err(pty_error)?.generation;
@@ -244,12 +224,22 @@ impl Sessions {
             if &profile != shown {
                 return Err(crate::plans::stale());
             }
-            let cmd = ssh_command(&profile)?;
+            let (cmd, _fingerprint) = ssh_command(&profile)?;
             #[cfg(target_os = "macos")]
             let (cmd, helper) = {
                 let mut cmd = cmd;
-                let helper = askpass(&mut cmd, &profile, english)?;
-                (cmd, Some(helper))
+                let helper = if let Some(window) = window {
+                    Some(Helper::prepare(
+                        &mut cmd,
+                        &profile,
+                        _fingerprint.as_deref(),
+                        english,
+                        window,
+                    )?)
+                } else {
+                    None
+                };
+                (cmd, helper)
             };
             #[cfg(not(target_os = "macos"))]
             let helper = None;
@@ -363,7 +353,42 @@ impl Sessions {
 }
 
 #[tauri::command]
+pub async fn session_secret_saved(shown: ServerProfile) -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    return crate::blocking(move || {
+        if connect::profile_by_alias(&shown.alias)? != shown {
+            return Err(crate::plans::stale());
+        }
+        crate::askpass::saved(&shown.id)
+    })
+    .await;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = shown;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn forget_session_secret(shown: ServerProfile) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    return crate::blocking(move || {
+        if connect::profile_by_alias(&shown.alias)? != shown {
+            return Err(crate::plans::stale());
+        }
+        crate::askpass::forget(&shown.id)
+    })
+    .await;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = shown;
+        Ok(())
+    }
+}
+
+#[tauri::command]
 pub async fn session_open(
+    window: tauri::WebviewWindow,
     shown: ServerProfile,
     cols: u16,
     rows: u16,
@@ -372,7 +397,12 @@ pub async fn session_open(
 ) -> Result<String> {
     let sessions = sessions.inner().clone();
     crate::blocking(move || {
-        sessions.open(&shown, size(cols, rows)?, language.as_deref() == Some("en"))
+        sessions.open(
+            &shown,
+            size(cols, rows)?,
+            language.as_deref() == Some("en"),
+            Some(&window),
+        )
     })
     .await
 }
@@ -568,9 +598,9 @@ mod tests {
         let size = size(91, 29).unwrap();
         let mut stale = p.clone();
         stale.port = 0;
-        assert!(store.open(&stale, size, false).is_err());
-        let a = store.open(&p, size, false).unwrap();
-        let b = store.open(&p, size, false).unwrap();
+        assert!(store.open(&stale, size, false, None).is_err());
+        let a = store.open(&p, size, false, None).unwrap();
+        let b = store.open(&p, size, false, None).unwrap();
         let run = |key: String| {
             let store = store.clone();
             let (send, receive) = mpsc::channel();

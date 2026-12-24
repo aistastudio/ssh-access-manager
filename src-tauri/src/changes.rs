@@ -35,6 +35,8 @@ impl Change {
     }
 }
 pub struct LocalPlan {
+    #[cfg(target_os = "macos")]
+    remove: bool,
     files: Vec<Change>,
     source: Option<ImportSource>,
     profile: ServerProfile,
@@ -390,6 +392,8 @@ fn build_plan(
     }
     let config_source = item.config_source.clone();
     let plan_id = registry.register(LocalPlan {
+        #[cfg(target_os = "macos")]
+        remove,
         source,
         files,
         identity,
@@ -485,6 +489,10 @@ pub fn commit(plan: LocalPlan) -> Result<ServerProfile> {
     }
     for f in &plan.files {
         f.check()?;
+    }
+    #[cfg(target_os = "macos")]
+    if plan.remove {
+        crate::askpass::forget(&plan.profile.id)?;
     }
     if let Some(line) = plan.pin {
         let fp = plan

@@ -238,6 +238,18 @@ impl AppLock {
         s.refresh(&self.dir)?;
         Ok(s)
     }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn login_revision(&self) -> Result<u64> {
+        let s = self.current()?;
+        if s.blocked {
+            return Err(locked());
+        }
+        Ok(s.revision)
+    }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn login_valid(&self, revision: u64) -> bool {
+        self.login_revision().is_ok_and(|v| v == revision)
+    }
     pub fn permits(&self, command: &str) -> bool {
         if matches!(command, "app_lock_status" | "app_unlock" | "lock_app") {
             return true;
@@ -469,11 +481,27 @@ extern "C" {
     fn ssh_touch_available() -> i32;
     fn ssh_touch_unlock(english: i32) -> i32;
     fn ssh_watch_screen(lock: extern "C" fn());
+    fn ssh_watch_deactivation(blur: extern "C" fn());
+    fn ssh_login_sheet_active() -> i32;
+}
+
+pub fn login_sheet_active() -> bool {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        ssh_login_sheet_active() == 1
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 #[cfg(target_os = "macos")]
 pub fn watch(app: &tauri::AppHandle) {
     static HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+    extern "C" fn deactivated() {
+        if let Some(app) = HANDLE.get() {
+            lock_window(app, true);
+        }
+    }
     extern "C" fn screen_locked() {
         if let Some(app) = HANDLE.get() {
             lock_window(app, false);
@@ -482,6 +510,7 @@ pub fn watch(app: &tauri::AppHandle) {
     if HANDLE.set(app.clone()).is_ok() {
         unsafe {
             ssh_watch_screen(screen_locked);
+            ssh_watch_deactivation(deactivated);
         }
     }
 }

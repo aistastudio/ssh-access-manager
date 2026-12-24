@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useContext, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { AccessContext } from "../lib/appLock";
 import {
   ShieldCheck,
   ShieldAlert,
@@ -62,6 +64,18 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
   const [command, setCommand] = useState("");
   const [retry, setRetry] = useState(0);
   const demo = p.is_demo;
+  const { status } = useContext(AccessContext);
+  const [savedLogin, setSavedLogin] = useState<ServerProfile>();
+  useEffect(() => {
+    let active = true;
+    setSavedLogin(undefined);
+    if (status.mac && !status.locked && !demo) {
+      void invoke<boolean>("session_secret_saved", { shown: p })
+        .then(saved => { if (active && saved) setSavedLogin(p); })
+        .catch(() => { /* An unavailable store must not prevent a manual login. */ });
+    }
+    return () => { active = false; };
+  }, [p, demo, status.mac, status.locked, retry]);
   const busy = !!working || refreshing;
   const trust = trustResult?.profile === p ? trustResult.value : null;
   const trustFailure = auditTrustError?.profile === p ? auditTrustError.message : null;
@@ -267,6 +281,16 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
                   : "home.password",
             )}
           </dd>
+          {savedLogin === p && <>
+            <dt>{t("server.savedLogin")}</dt>
+            <dd>
+              <button className="link" disabled={busy} onClick={() => void run(async () => {
+                await invoke("forget_session_secret", { shown: p });
+                setSavedLogin(undefined);
+                setNotice(t("server.forgotLogin"));
+              })}>{t(p.identity_path ? "server.forgetPassphrase" : "server.forgetPassword")}</button>
+            </dd>
+          </>}
           {p.identity_path && (
             <>
               <dt>{t("server.device")}</dt>

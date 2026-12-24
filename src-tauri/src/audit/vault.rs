@@ -1,5 +1,8 @@
 //! Версионированное локальное хранилище очищенных снимков аудита.
 //! Системное хранилище защищает случайный ключ, ring — содержимое контейнера.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod login;
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ring::{
     aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM},

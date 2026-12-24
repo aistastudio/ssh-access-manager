@@ -5,6 +5,8 @@
 
 mod agent;
 mod app_lock;
+#[cfg(target_os = "macos")]
+mod askpass;
 mod audit;
 mod changes;
 mod clipboard;
@@ -23,6 +25,8 @@ mod window_state;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "macos")]
+    askpass::client_if_requested();
     use tauri::Manager;
     let dispatch: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         app_lock::app_lock_status,
@@ -31,6 +35,8 @@ pub fn run() {
         app_lock::save_app_lock,
         app_lock::lock_app,
         app_lock::touch_available,
+        sessions::session_secret_saved,
+        sessions::forget_session_secret,
         sessions::session_open,
         sessions::session_read,
         sessions::session_write,
@@ -120,7 +126,9 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             window_state::track(window, event);
-            if matches!(event, tauri::WindowEvent::Focused(false)) {
+            if matches!(event, tauri::WindowEvent::Focused(false))
+                && !app_lock::login_sheet_active()
+            {
                 app_lock::lock_window(window.app_handle(), true);
             }
             if matches!(event, tauri::WindowEvent::Destroyed) {

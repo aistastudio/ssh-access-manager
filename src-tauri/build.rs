@@ -3,8 +3,10 @@ fn main() {
     println!("cargo:rerun-if-changed=icons");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=src/app_lock.m");
+        println!("cargo:rerun-if-changed=src/login_sheet.m");
         cc::Build::new()
             .file("src/app_lock.m")
+            .file("src/login_sheet.m")
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("ssh_access_local_auth");
