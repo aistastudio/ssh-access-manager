@@ -7,6 +7,7 @@ import { ChevronDown, CircleDot, History, Plus, RotateCw, SquareTerminal, X } fr
 import { AccessContext, lockError, sessionPaused } from "../lib/appLock";
 import { Transcript, type CaptureStatus } from "../lib/transcript";
 import { TerminalClipboard, type ClipboardReceiver } from "./TerminalClipboard";
+import { SessionPicker } from "./SessionPicker";
 import { ConnectionHistory } from "./ConnectionHistory";
 import { getLanguage, t } from "../i18n";
 import { defaultAppearance, acquireFont, terminalOptions, themes, type Appearance } from "../lib/terminalAppearance";
@@ -108,12 +109,30 @@ export function Sessions({ model, profiles, visible, onServers, mac, appearance,
   const { tabs, active, select, open, close, update, full, restored } = model;
   const { status } = useContext(AccessContext);
   const [history, setHistory] = useState(false);
-  const [chosen, setChosen] = useState("");
+  const [picking, setPicking] = useState(false);
+  const launcher = useRef<HTMLDivElement>(null);
   const [confirm, setConfirm] = useState<number>();
   const current = tabs.find((tab) => tab.key === active);
   const target = tabs.find((tab) => tab.key === confirm);
   const available = profiles.filter((p) => eligible(p, mac));
-  const selected = available.find((p) => p.id === chosen) ?? available[0];
+  const disabled = full || !restored || profilesLoading || !!profilesError || !available.length;
+  const canPick = visible && !history && !disabled && !status.locked && !settingsOpen && !target;
+  const showPicker = picking && canPick;
+  const blocked = !!target || settingsOpen || status.locked || showPicker;
+
+  useEffect(() => {
+    if (!canPick) setPicking(false);
+    if (!showPicker) return;
+    function outside(event: Event) {
+      if (!launcher.current?.contains(event.target as Node)) setPicking(false);
+    }
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("focusin", outside);
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("focusin", outside);
+    };
+  }, [canPick, showPicker]);
   const reconnect = available.find((p) => p.id === current?.profile.id);
   const strip = useRef<HTMLDivElement>(null);
   const [overflow, setOverflow] = useState(false);
@@ -140,19 +159,19 @@ export function Sessions({ model, profiles, visible, onServers, mac, appearance,
         aria-label={t("sessions.history")} title={t("sessions.history")}>
         <History size={16} />{!current && t("sessions.history")}
       </button>
-      {selected ? (
-        <div className="session-launch">
-          <select className="control" aria-label={t("sessions.pick")} value={selected.id}
-            title={t("sessions.pick") + " · " + endpoint(selected)}
-            onChange={(e) => setChosen(e.target.value)}>
-            {available.map((p) => (
-              <option key={p.id} value={p.id}>{p.name} · {endpoint(p)}</option>
-            ))}
-          </select>
-          <button className="btn primary" disabled={full || !restored || profilesLoading || !!profilesError}
-            aria-label={t("sessions.add")} title={t("sessions.add") + " · " + endpoint(selected)} onClick={() => open(selected)}>
-            <Plus size={16} />{!current && t("sessions.add")}
+      {available.length ? (
+        <div className="session-launch" ref={launcher}>
+          <button className="btn primary" disabled={disabled} aria-haspopup="dialog" aria-expanded={showPicker}
+            aria-label={t("sessions.add")} title={t("sessions.add")} onClick={() => setPicking(!picking)}>
+            <Plus size={17} />{!current && t("sessions.add")}
           </button>
+          {showPicker && <SessionPicker profiles={available} choose={profile => {
+            setPicking(false);
+            open(profile);
+          }} dismiss={() => {
+            setPicking(false);
+            launcher.current?.querySelector("button")?.focus();
+          }} />}
         </div>
       ) : <button className="btn" onClick={onServers}>{t("nav.servers")}</button>}
     </header>
@@ -209,9 +228,9 @@ export function Sessions({ model, profiles, visible, onServers, mac, appearance,
             tab.status === "paused" ? (
               <PausedPane key={tab.key} tab={tab} visible={visible && !history && active === tab.key}
                 connect={active === tab.key && reconnect === tab.profile && !profilesLoading && !profilesError ? () => open(tab.profile, tab.key) : undefined}
-                blocked={!!target || settingsOpen || status.locked} appearance={appearance} />
+                blocked={blocked} appearance={appearance} />
             ) : (
-              <ConsolePane key={tab.key} tab={tab} update={update} restart={reconnect && active === tab.key ? () => open(reconnect, active) : undefined} visible={visible && !history && active === tab.key} blocked={!!target || settingsOpen || status.locked} appearance={appearance} />
+              <ConsolePane key={tab.key} tab={tab} update={update} restart={reconnect && active === tab.key ? () => open(reconnect, active) : undefined} visible={visible && !history && active === tab.key} blocked={blocked} appearance={appearance} />
             )
           ))}
         </div>
@@ -219,7 +238,7 @@ export function Sessions({ model, profiles, visible, onServers, mac, appearance,
         <div className="sessions-empty">
           <SquareTerminal size={38} />
           <h2>{t("sessions.empty")}</h2>
-          <p>{t(selected ? "sessions.start" : "sessions.noServers")}</p>
+          <p>{t(available.length ? "sessions.start" : "sessions.noServers")}</p>
           {!mac && <p>{t("sessions.keyOnly")}</p>}
         </div>
       )}
@@ -352,7 +371,7 @@ function ConsolePane({ tab, visible, blocked, update, appearance, restart }: {
         if (disposed || !id) return;
         term.options.disableStdin = false;
         update(key, "running");
-        if (host.clientWidth && !document.querySelector("dialog[open]")) term.focus();
+        if (host.clientWidth && !document.querySelector("dialog[open], .session-picker")) term.focus();
         while (id && !disposed) {
           if (sessionPaused()) await sessionPaused();
           if (disposed || !id) return;

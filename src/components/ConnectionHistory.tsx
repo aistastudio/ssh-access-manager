@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight, Plus, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { t, locale, formatTimestamp } from "../i18n";
 import type { ServerProfile, Target } from "../lib/connect";
+import { matchTerminalProfile } from "../lib/terminalProfiles";
 import { TranscriptViewer } from "./TranscriptViewer";
 import { describeError, endpoint, SearchField } from "./Ui";
 
@@ -79,9 +80,7 @@ type TerminalHistory = {
 };
 
 function OpenTab({ entry, history }: { entry: Entry; history: TerminalHistory }) {
-  // A log entry is never a connection target. Only use a current, eligible profile.
-  const profile = history.profiles.find(p => p.alias === entry.alias && p.host === entry.host &&
-    p.port === entry.port && p.user === entry.user);
+  const profile = matchTerminalProfile(history.profiles, entry);
   if (!profile) return <small>{t("history.unavailable")}</small>;
   return <button className="link" disabled={history.full}
     aria-label={t("sessions.add") + " · " + endpoint(profile)}
