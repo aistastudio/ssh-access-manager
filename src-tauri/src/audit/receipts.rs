@@ -112,7 +112,6 @@ impl RecordedAssessment {
     }
 }
 
-#[derive(Debug)]
 pub(super) struct CleanupPlan {
     revision: Option<String>,
     planned_at_ms: u64,
@@ -443,14 +442,14 @@ impl ReceiptStore {
         now_ms: u64,
     ) -> Result<Vec<PlanReference>> {
         self.update(root, false, |container, revision| {
-            if revision != plan.revision.as_deref()
-                || now_ms < plan.planned_at_ms
-                || plan
-                    .candidates
-                    .iter()
-                    .any(|reference| !container.eligible(reference, now_ms))
-            {
+            if revision != plan.revision.as_deref() || now_ms < plan.planned_at_ms {
                 return Err(Conflict);
+            }
+            for reference in &plan.candidates {
+                if container.receipt(reference)?.is_none() || !container.eligible(reference, now_ms)
+                {
+                    return Err(Conflict);
+                }
             }
             container
                 .receipts
@@ -660,6 +659,20 @@ mod tests {
         assert!(store.load(root, first.reference()).unwrap().is_some());
         let mut bad_digest = serde_json::to_value(&first).unwrap();
         bad_digest["reference"]["digest"] = serde_json::to_value([0u8; 32]).unwrap();
+        let hold = serde_json::json!({"digest": first.reference().digest, "hold": true});
+        let unbound = serde_json::json!({"digest": second.reference().digest, "hold": true});
+        let impossible_time = serde_json::json!({
+            "digest": first.reference().digest,
+            "hold": false,
+            "assessment": {
+                "checked_at_ms": first.started_at_ms(),
+                "state": {
+                    "kind": "terminal",
+                    "outcome": "committed",
+                    "verified_at_ms": first.started_at_ms() - 1,
+                },
+            },
+        });
         for invalid in [
             serde_json::to_vec(&Container {
                 version: VERSION + 1,
@@ -674,13 +687,29 @@ mod tests {
             .unwrap(),
             serde_json::to_vec(&serde_json::json!({"version": VERSION, "receipts": [bad_digest]}))
                 .unwrap(),
-            vec![0; MAX_BYTES + 1],
+            serde_json::to_vec(&serde_json::json!({
+                "version": VERSION, "receipts": [&first], "retention": [&hold, &hold],
+            }))
+            .unwrap(),
+            serde_json::to_vec(&serde_json::json!({
+                "version": VERSION, "receipts": [&first], "retention": [&unbound],
+            }))
+            .unwrap(),
+            serde_json::to_vec(&serde_json::json!({
+                "version": VERSION, "receipts": [&first], "retention": [&impossible_time],
+            }))
+            .unwrap(),
+            vec![0; MAX_CONTAINER_BYTES + 1],
         ] {
             let (_, revision) = vault::load(&dir).unwrap().unwrap();
             vault::save(&dir, Some(&revision), &invalid).unwrap();
             let sealed_invalid = fs::read(&path).unwrap();
             assert_eq!(store.references(root), Err(Unavailable));
             assert_eq!(store.insert(root, &second), Err(Unavailable));
+            assert!(matches!(
+                store.plan_cleanup(root, u64::MAX),
+                Err(Unavailable)
+            ));
             assert_eq!(fs::read(&path).unwrap(), sealed_invalid);
         }
     }
