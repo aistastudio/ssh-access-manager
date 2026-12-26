@@ -42,6 +42,14 @@ node tests/ux.cjs
 
 Set `CHROMIUM_PATH` to an existing Chromium executable to use that browser instead. Rebuild the frontend after any UI change. For release archives, see [third-party notices](THIRD_PARTY.md).
 
+## SSH and vault integration checks
+
+On macOS with Docker running, use `bash scripts/test-install-loopback.sh` to install a temporary key, verify sign-in and immediately import the same host. The fixture uses disposable Debian 12 and 13 SSH servers on loopback. The extra Debian 13 case extends the time OpenSSH retains penalties for repeated connections without authentication. Keep the server protections enabled when investigating a failure.
+
+The hosted [Checks workflow](.github/workflows/checks.yml) runs the production vault with synthetic data, a temporary macOS keychain or Windows DPAPI, and a second process. It checks stale writes, refusal when the key is unavailable, recovery, transcript isolation and cleanup. The macOS step changes the runner's default keychain temporarily. Never run this script against a personal profile.
+
+For manual acceptance, use disposable OS accounts and synthetic reports and recordings. On macOS, allow and deny access in the system prompt on separate attempts. On Windows, try opening the same protected data at the same path under a second user. Check that a refusal leaves the original files unchanged, that the first account can still open them after restarting the app, and that connection history contains no secrets.
+
 ## Как предложить изменение
 
 Можно писать по-русски. Укажите версию приложения и OpenSSH, ОС, шаги воспроизведения, ожидаемый и фактический результат. Используйте вымышленные адреса и удалите личные данные. Для конфиденциальных сообщений см. [SECURITY.md](SECURITY.md).
