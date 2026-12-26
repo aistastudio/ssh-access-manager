@@ -142,7 +142,7 @@ const fs = require("fs");
         };
         Object.assign(mocks, {
           list_profiles:
-            mode === "empty"
+            mode === "empty" || mode === "winProbe"
               ? []
               : [
                   p1,
@@ -162,7 +162,7 @@ const fs = require("fs");
           terminal_fonts: ["0xProto Nerd Font", "0xProto Nerd Font Mono", "0xProto Nerd Font Propo", "Menlo", "Courier New", "Arial"],
           terminal_catalog: {
             selected: "system",
-            platform: "macos",
+            platform: mode === "winProbe" ? "windows" : "macos",
             apps: [
               { id: "system", name: "Terminal", selectable: true },
               { id: "iterm2", name: "iTerm2", selectable: true },
@@ -336,7 +336,7 @@ const fs = require("fs");
         window.finishSession = (id, exit) => readers.get(id)({ data: "", exit });
         const lockedAtLaunch = ["locked","autoTouch","passwordOnly"].includes(mode);
         let protection = {enabled:lockedAtLaunch, locked:lockedAtLaunch, manual:false, minutes:5, blur:false,
-          mac:mode !== "winLock", touch:lockedAtLaunch && mode !== "passwordOnly", revision:0};
+          mac:!["winLock","winProbe"].includes(mode), touch:lockedAtLaunch && mode !== "passwordOnly", revision:0};
         window.touchPrompts = 0;
         window.allowTouch = mode === "autoTouch";
         window.lockTest = (manual = false) => {
@@ -376,6 +376,9 @@ const fs = require("fs");
               return {...protection};
             }
             calls.push([cmd, args]);
+            if (cmd === "observe_host_key" && window.probeError) throw window.probeError;
+            if (cmd === "plan_profile_change" && window.planChangeError) throw window.planChangeError;
+            if (cmd === "apply_profile_change" && window.applyChangeError) throw window.applyChangeError;
             if (cmd === "session_secret_saved") return mode === "savedLogin" && !window.forgotLogin;
             if (cmd === "forget_session_secret") { window.forgotLogin = true; return; }
             if (cmd === "read_clipboard_fingerprint") {
@@ -644,6 +647,112 @@ const fs = require("fs");
         ),
         [],
       );
+    await boot("winProbe");
+    await click("Подключиться к серверу");
+    await fill("Адрес или user@host", "home.example");
+    await fill("Имя пользователя", "alex");
+    await p.keyboard.press("Enter");
+    await click("Далее");
+    await p.evaluate(() => {
+      window.probeError = { code:"Io", message:"Сервер отклонил соединение. Проверьте номер порта и состояние службы SSH." };
+    });
+    await click("Проверить ключ сервера");
+    await p.getByRole("alert").filter({hasText:"Сервер отклонил соединение"}).waitFor();
+    assert(await button("Показать изменения").isDisabled());
+    const hostPin = "SHA256:+/CUr/tnlVuLBh6xiMWIWeQwUYrqDMXQwCDl/wa2BVk";
+    await p.evaluate(fp => {
+      window.probeError = null;
+      mocks.observe_host_key.changed = false;
+      mocks.observe_host_key.scan_complete = false;
+      mocks.observe_host_key.observed_fingerprints = ["ssh-ed25519 " + fp];
+      mocks.host_trust.status = "Unverified";
+    }, hostPin);
+    await click("Проверить ключ сервера");
+    await p.getByText(/Сервер ответил не на все запросы ключей/).waitFor();
+    assert(await button("Показать изменения").isDisabled());
+    await input.fill("256 " + hostPin + " host (ED25519)");
+    await p.evaluate(() => {
+      window.planChangeError = { code:"Io", message:"Сервер не ответил вовремя. Проверьте адрес, порт и подключение к сети." };
+    });
+    await click("Показать изменения");
+    await p.getByRole("alert").filter({hasText:"Сервер не ответил вовремя"}).waitFor();
+    assert.equal(await input.inputValue(), hostPin);
+    await p.evaluate(() => { window.planChangeError = null; });
+    await click("Показать изменения");
+    assert.equal((await last("plan_profile_change")).fingerprint, hostPin);
+    await p.evaluate(() => {
+      window.applyChangeError = {
+        code:"HostKeyChanged",
+        message:"Ключ хоста не подтверждён, изменился или отозван. Сверьте его независимо.",
+      };
+    });
+    await click("Сохранить профиль");
+    await p.getByRole("alert").filter({hasText:"Ключ хоста не подтверждён"}).waitFor();
+    assert(await button("Показать изменения").isDisabled());
+    assert.equal(await input.count(), 0);
+    await p.evaluate(() => { window.applyChangeError = null; });
+    await click("Проверить ключ сервера");
+    await input.fill("ssh-ed25519 " + hostPin);
+    await click("Показать изменения");
+    await click("Сохранить профиль");
+    assert.deepEqual(await last("apply_profile_change"), { planId:"change" });
+    // The card verifies the same canonical fingerprint without signing in.
+    await button("Сверить и показать план").waitFor();
+    await input.fill("SHA256:short");
+    assert(await button("Сверить и показать план").isDisabled());
+    await input.fill("256 " + hostPin + " host (ED25519)");
+    await click("Сверить и показать план");
+    assert.deepEqual(await last("plan_profile_change"), {
+      draft: null, alias: "web", fingerprint: hostPin, verifyIdentity: undefined, source: undefined,
+    });
+    await p.evaluate(fp => {
+      mocks.host_trust.status = "Verified";
+      mocks.apply_profile_change = { ...mocks.apply_profile_change, host_key_verified: true, host_key_fingerprint: fp };
+    }, hostPin);
+    await click("Сохранить отпечаток");
+    await p.getByText("Ключ сервера сверен").first().waitFor();
+    assert.equal(await last("open_terminal_ssh"), undefined);
+    assert.equal(await last("verify_profile_login"), undefined);
+    console.log("PASS Windows partial scan, retries, stale fingerprint and saving from the wizard and server card");
+    for (const encrypted of [true, false]) {
+      await boot("winProbe");
+      await p.evaluate(({encrypted, hostPin}) => {
+        mocks.inventory_keys[0].encrypted = encrypted;
+        mocks.inventory_keys[0].fingerprint = "SHA256:fixture";
+        mocks.observe_host_key.changed = false;
+        mocks.observe_host_key.observed_fingerprints = ["ssh-ed25519 " + hostPin];
+      }, { encrypted, hostPin });
+      await click("Подключиться к серверу");
+      await fill("Адрес или user@host", "home.example");
+      await fill("Имя пользователя", "alex");
+      await p.keyboard.press("Enter");
+      await p.getByRole("radio", { name: /У меня уже есть ключ/ }).check();
+      await p.getByLabel("Ключ на этом устройстве").selectOption("/demo/id_review");
+      await click("Проверить ключ сервера");
+      await input.waitFor();
+      const loginCheck = p.getByRole("checkbox", { name: /Проверить вход выбранным ключом/ });
+      if (!encrypted) {
+        assert(await loginCheck.isChecked());
+        await loginCheck.uncheck();
+      }
+      const next = exact("Показать изменения");
+      assert(await next.isDisabled());
+      await input.fill(hostPin);
+      if (encrypted) await p.getByText(/Этот ключ защищён парольной фразой/).waitFor();
+      await next.click();
+      const unchecked = await last("plan_profile_change");
+      assert.equal(unchecked.verifyIdentity, undefined);
+      await p.getByText(/Профиль будет сохранён без подтверждения входа/).waitFor();
+      if (encrypted) continue;
+      await click("Назад");
+      await loginCheck.check();
+      await click("Проверить вход и показать план");
+      const plan = await last("plan_profile_change");
+      assert.equal(plan.fingerprint, hostPin);
+      assert.equal(plan.verifyIdentity, "SHA256:fixture");
+      await p.getByText(/Вход подтверждён выбранным ключом/).waitFor();
+    }
+    console.log("PASS Windows distinguishes host verification, a protected key and a tested sign-in");
     await boot("empty");
     await click("Подключиться к серверу");
     await fill("Адрес или user@host", "home.example");

@@ -140,6 +140,16 @@ def append_rust_supplement(lines, manifest, revision):
     if not match or not revision:
         return False
     repo = match.group(1)
+    if repo in ("warp-tech/russh", "kobzol/rust-delegate") and manifest.get("license") in (
+        "Apache-2.0", "MIT OR Apache-2.0"
+    ):
+        # These crates declare Apache-2.0 but ship no standalone license file.
+        if manifest["name"] in ("russh", "russh-cryptovec"):
+            lines.extend(["Copyright 2016 Pierre-Étienne Meunier (src/lib.rs)", ""])
+        lines.extend(["Standard Apache-2.0 license from the archived SPDX license list.", ""])
+        path = SUPPLEMENTS / "spdx-license-list-data/v3.26.0/Apache-2.0.txt"
+        append_file(lines, path.relative_to(ROOT).as_posix(), path)
+        return True
     directory = SUPPLEMENTS / repo / revision
     if not directory.is_dir():
         return False

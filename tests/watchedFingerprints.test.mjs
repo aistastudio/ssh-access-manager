@@ -1,10 +1,19 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isWatchedFingerprint, watchedFingerprintError } from "../src/lib/watchedFingerprints.ts";
+import { hostFingerprintInput, isWatchedFingerprint, watchedFingerprintError } from "../src/lib/watchedFingerprints.ts";
 
 const fingerprint = bytes => `SHA256:${Buffer.from(bytes).toString("base64").slice(0, -1)}`;
 const zero = fingerprint(new Uint8Array(32));
 const ff = fingerprint(new Uint8Array(32).fill(255));
+
+test("host verification accepts one full OpenSSH line and never selects between fingerprints", () => {
+  for (const line of [zero, `ssh-ed25519 ${zero}`, `256 ${zero} host key (ED25519)\r\n`]) {
+    assert.equal(hostFingerprintInput(line), zero);
+  }
+  for (const line of [`ssh-rsa ${zero}\nssh-ed25519 ${ff}`, `256 ${zero} ${ff} (RSA)`, "ssh-rsa SHA256:short", `comment ${zero}`]) {
+    assert.equal(hostFingerprintInput(line), line);
+  }
+});
 
 test("only canonical OpenSSH SHA256 fingerprints are accepted", () => {
   for (const valid of [zero, ff, fingerprint(Uint8Array.from({ length: 32 }, (_, i) => i))]) {

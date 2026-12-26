@@ -1536,7 +1536,9 @@ fn scan_remote(
     *known_hosts = format!("UserKnownHostsFile=\"{path}\"");
     args.push(collector_command(options)?);
     #[cfg(windows)]
-    let mut cmd = Command::new(ssh_access_core::sshkeygen::windows_openssh("ssh.exe")?);
+    let mut cmd = ssh_access_core::sshkeygen::background_command(
+        &ssh_access_core::sshkeygen::windows_openssh("ssh.exe")?,
+    );
     #[cfg(not(windows))]
     let mut cmd = Command::new("/usr/bin/ssh");
     cmd.env_clear();

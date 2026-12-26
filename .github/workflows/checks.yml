@@ -26,6 +26,15 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+      - name: Test native vault persistence and recovery
+        if: runner.environment == 'github-hosted'
+        shell: bash
+        timeout-minutes: 30
+        run: bash scripts/test-native-vault.sh
+      - name: Test Windows host verification and profile persistence
+        if: runner.os == 'Windows'
+        run: |
+          cargo +stable test --locked -p ssh-access-manager --lib host_probe:: -- --test-threads=1
       - name: Test the Rust workspace
         if: runner.os == 'macOS'
         run: cargo +stable test --workspace --locked

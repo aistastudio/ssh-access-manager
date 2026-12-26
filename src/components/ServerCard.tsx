@@ -1,6 +1,7 @@
 import { useCallback, useContext, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AccessContext } from "../lib/appLock";
+import { hostFingerprintInput, isWatchedFingerprint } from "../lib/watchedFingerprints";
 import {
   ShieldCheck,
   ShieldAlert,
@@ -79,6 +80,8 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
   const busy = !!working || refreshing;
   const trust = trustResult?.profile === p ? trustResult.value : null;
   const trustFailure = auditTrustError?.profile === p ? auditTrustError.message : null;
+  const fingerprint = expected.trim();
+  const validFingerprint = isWatchedFingerprint(fingerprint);
   // Rechecking local trust cannot by itself dismiss a failure in the audit's pin validation.
   const trusted = !demo && trust?.status === "Verified" && !trustFailure;
   const onTrustLost = useCallback((message: string) => {
@@ -87,6 +90,10 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
     setNotice("");
     setRetry((n) => n + 1);
   }, [p]);
+  useEffect(() => {
+    setExpected("");
+    setPreview(null);
+  }, [p.id, p.host, p.port]);
   useEffect(() => {
     if (demo) return;
     let current = true;
@@ -121,13 +128,16 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
       onLock(false);
     }
   }
-  const change = (remove: boolean) =>
-    run(async () =>
+  const change = (remove: boolean) => {
+    if (!remove && !validFingerprint) return;
+    return run(async () =>
       setPreview({
-        plan: await planChange(null, p.alias, remove ? null : expected.trim()),
+        plan: await planChange(null, p.alias, remove ? null : fingerprint),
         remove,
       }),
+      remove ? "local" : "pin",
     );
+  };
   function confirm() {
     if (!preview) return;
     void run(async () => {
@@ -142,7 +152,7 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
       } finally {
         setPreview(null);
       }
-    });
+    }, preview.remove ? "local" : "pin");
   }
   const verify = () =>
     run(async () => {
@@ -188,15 +198,24 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
               disabled={busy}
               value={expected}
               placeholder="SHA256:…"
-              onChange={(e) => setExpected(e.target.value)}
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              onChange={(e) => {
+                setError("");
+                setExpected(hostFingerprintInput(e.target.value));
+              }}
             />
           </label>
+          {fingerprint && !validFingerprint && (
+            <p className="warning" role="status">{t("server.pinInvalid")}</p>
+          )}
           <button
             className="btn"
-            disabled={busy || !expected.trim()}
+            disabled={busy || !validFingerprint}
             onClick={() => void change(false)}
           >
-            {t("server.confirmPin")}
+            {t(working === "pin" ? "connect.scanning" : "server.confirmPin")}
           </button>
         </div>
       ) : (
@@ -246,7 +265,9 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
       )}
       {busy && !preview && working !== "audit" && (
         <p role="status" className="feedback">
-          {working === "login" ? t("server.terminalWait") : t("common.wait")}
+          {t(working === "login"
+            ? status.mac ? "server.terminalWait" : "connect.waitWindows"
+            : working === "pin" ? "connect.confirmingPin" : "common.wait")}
         </p>
       )}
       {notice && (
@@ -315,9 +336,9 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
             {when ? <History size={17} /> : <Activity size={17} />}
             {when ? t("server.savedCheck") : t("server.noLogin")}
           </h3>
-          <p>{when ?? t("server.checkHint")}</p>
+          <p>{when ?? t(status.mac ? "server.checkHint" : "server.checkWindows")}</p>
         </div>
-        {!demo && (
+        {!demo && (status.mac || p.identity_path) && (
           <button className="btn" disabled={!trusted || busy} onClick={() => void verify()}>
             <CheckCircle2 size={16} />
             {when ? t("server.recheck") : t("server.requestCheck")}

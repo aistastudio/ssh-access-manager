@@ -27,7 +27,7 @@ tempfile.workspace = true
 libc = "0.2"
 portable-pty = "0.9"
 ring = "0.17"
-zeroize = "=1.8.2"
+zeroize = "=1.9.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
@@ -37,10 +37,18 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWork
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSString"] }
 
 [target.'cfg(windows)'.dependencies]
+russh.workspace = true
+tokio = { version = "1", features = ["rt", "net", "time"] }
 windows = { version = "0.62", features = ["Win32_Graphics_DirectWrite", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Ole"] }
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]
 
 [dev-dependencies]
+russh.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "sync"] }
+
+[[example]]
+name = "native-vault"
+path = "src/audit/native_acceptance.rs"
+test = false

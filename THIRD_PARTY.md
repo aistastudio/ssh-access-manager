@@ -20,6 +20,7 @@ The default inventory includes:
 - Vite and Tailwind CSS, whose runtime polyfill and generated CSS are present in the frontend build.
 - The union of the Rust dependency graphs for `aarch64-apple-darwin` and `x86_64-pc-windows-msvc`, with normal and build edges and the Tauri `custom-protocol` feature. Build dependencies and procedural macros are included conservatively, and their resolution can depend on the generation host.
 - Standalone license, copyright and notice files found in those packages, including nested files such as ring's third-party licenses and the Unicode notices in Rust crates.
+- The archived Apache-2.0 text for the russh workspace packages and delegate when their crate archives omit the standalone license. The generator includes the copyright headers from russh and russh-cryptovec.
 
 Use the repeatable `--target` option to select the actual release targets if they differ from the defaults. For example:
 

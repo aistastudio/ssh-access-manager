@@ -56,7 +56,13 @@ export interface HostKeyObservation {
   trusted_fingerprint?: string | null;
   changed: boolean;
   observed_fingerprints: string[];
+  scan_complete: boolean;
   note: string;
+}
+
+export function isHostKeyChanged(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error &&
+    error.code === "HostKeyChanged";
 }
 
 function ensureDesktop(): void {
@@ -98,6 +104,7 @@ export interface ParsedConfig {
 export const importConfig = () => invoke<{ config: ParsedConfig }>("import_ssh_config");
 export interface LoginKey {
   path: string;
+  encrypted?: boolean | null;
   fingerprint: string;
   public_part: string | null;
 }

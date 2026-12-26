@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
+import { AccessContext } from "../lib/appLock";
+import { hostFingerprintInput } from "../lib/watchedFingerprints";
 import {
   ArrowRight,
   Check,
@@ -24,6 +26,7 @@ import {
   applyChange,
   importConfig,
   importHost,
+  isHostKeyChanged,
   type LoginKey,
   type ImportedHost,
   type ParsedConfig,
@@ -70,6 +73,7 @@ const steps = [
   "connect.confirmStep",
 ] as const;
 export function ConnectWizard({ initialIdentity, onClose, onSaved }: Props) {
+  const { status } = useContext(AccessContext);
   const [step, setStep] = useState(0);
   const [address, setAddress] = useState("");
   const [name, setName] = useState("");
@@ -96,6 +100,7 @@ export function ConnectWizard({ initialIdentity, onClose, onSaved }: Props) {
   const [creating, setCreating] = useState(false);
   const [config, setConfig] = useState<ParsedConfig | null>(null);
   const [obs, setObs] = useState<HostKeyObservation | null>(null);
+  const [scanning, setScanning] = useState(false);
   const [expected, setExpected] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const [request, setRequest] = useState("");
@@ -106,7 +111,8 @@ export function ConnectWizard({ initialIdentity, onClose, onSaved }: Props) {
   const login = target?.user;
   const selected = method.kind === "existing_key" ? method.identity_path : "";
   const identity = keys.find((k) => k.path === selected);
-  const verify = verifyKey && !!identity;
+  const manualLogin = !status.mac && identity?.encrypted === true;
+  const verify = verifyKey && !!identity && !manualLogin;
   const matches =
     obs?.observed &&
     !obs.changed &&
@@ -130,7 +136,7 @@ export function ConnectWizard({ initialIdentity, onClose, onSaved }: Props) {
         setLocalKeys(
           data.flatMap((k) =>
             k.is_private_file && k.fingerprint
-              ? [{ path: k.path, fingerprint: k.fingerprint, public_part: k.public_part }]
+              ? [{ path: k.path, fingerprint: k.fingerprint, public_part: k.public_part, encrypted: k.encrypted }]
               : [],
           ),
         );
@@ -164,6 +170,10 @@ export function ConnectWizard({ initialIdentity, onClose, onSaved }: Props) {
     try {
       await fn();
     } catch (e) {
+      if (isHostKeyChanged(e)) {
+        setObs(null);
+        setExpected("");
+      }
       setError(describeError(e));
     } finally {
       setBusy(false);
@@ -272,10 +282,15 @@ export function ConnectWizard({ initialIdentity, onClose, onSaved }: Props) {
     setExpected("");
     setRequest("");
     setObs(null);
-    const result = await observeHostKey(target.host, target.port);
-    setObs(result);
-    if (!result.changed && result.observed && result.trusted_fingerprint) {
-      setExpected(result.trusted_fingerprint);
+    setScanning(true);
+    try {
+      const result = await observeHostKey(target.host, target.port);
+      setObs(result);
+      if (!result.changed && result.observed && result.trusted_fingerprint) {
+        setExpected(result.trusted_fingerprint);
+      }
+    } finally {
+      setScanning(false);
     }
   }
   return (
@@ -564,9 +579,10 @@ export function ConnectWizard({ initialIdentity, onClose, onSaved }: Props) {
               {t("connect.hostKey")}
             </h3>
             {!knownMatch && <p>{t("connect.checkHelp")}</p>}
-            <button className="btn" onClick={() => void run(readHostKey)}>
-              {t(obs ? "connect.restart" : "connect.checkHostKey")}
+            <button className="btn" aria-busy={scanning} onClick={() => void run(readHostKey)}>
+              {t(scanning ? "connect.scanning" : obs ? "connect.restart" : "connect.checkHostKey")}
             </button>
+            {error && <p role="alert" className="feedback error">{error}</p>}
             {obs && (
               <>
                 {obs.observed_fingerprints.map((fp) => (
@@ -580,17 +596,21 @@ export function ConnectWizard({ initialIdentity, onClose, onSaved }: Props) {
                   </p>
                 ) : obs.observed ? (
                   <>
+                    {obs.scan_complete === false && (
+                      <p className="feedback warning" role="status">{t("connect.partialHostScan")}</p>
+                    )}
                     {knownMatch && <p className="feedback success">{t("connect.knownMatch")}</p>}
                     <label className="field">
                       {t(knownMatch ? "connect.knownPin" : "server.pin")}
                       <input
                         value={expected}
                         placeholder="SHA256:…"
+                        autoComplete="off"
                         autoCapitalize="none"
                         spellCheck={false}
                         onChange={(e) => {
                           clear();
-                          setExpected(e.target.value);
+                          setExpected(hostFingerprintInput(e.target.value));
                         }}
                       />
                     </label>
@@ -605,7 +625,8 @@ export function ConnectWizard({ initialIdentity, onClose, onSaved }: Props) {
                 )}
               </>
             )}
-            {identity && (
+            {manualLogin && <p className="feedback" role="status">{t("connect.manualWindows")}</p>}
+            {identity && !manualLogin && (
               <div className="stack">
                 <label className="check-line">
                   <input
@@ -621,7 +642,7 @@ export function ConnectWizard({ initialIdentity, onClose, onSaved }: Props) {
                 <code className="fingerprint">
                   {identity.path} · {identity.fingerprint}
                 </code>
-                <p>{t(verify ? "connect.testHint" : "connect.unchecked")}</p>
+                <p>{t(verify ? status.mac ? "connect.testHint" : "connect.testWindows" : "connect.unchecked")}</p>
               </div>
             )}
             {identity?.public_part && (
@@ -690,13 +711,19 @@ export function ConnectWizard({ initialIdentity, onClose, onSaved }: Props) {
           </div>
         )}
       </fieldset>
-      {busy && step === 2 && verify && matches && <p role="status">{t("connect.testWait")}</p>}
+      {busy && !scanning && ((step === 2 && matches) || step === 3) && (
+        <p role="status">
+          {t(step === 2 && verify
+            ? status.mac ? "connect.testWait" : "connect.waitWindows"
+            : "connect.confirmingPin")}
+        </p>
+      )}
       {notice && (
         <p className="success" role="status">
           {notice}
         </p>
       )}
-      {error && (
+      {step !== 2 && error && (
         <p role="alert" className="feedback error">
           {error}
         </p>

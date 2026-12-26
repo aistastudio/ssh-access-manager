@@ -2,7 +2,7 @@
 //! Журнал позволяет вернуть только собственные незавершённые изменения.
 use crate::{
     commands::app_paths,
-    connect::{confirm_pin, pin_path},
+    connect::{confirm_pin, pin_path, reconfirm_pin},
     import::ImportSource,
     plans::{id, stale, Registry},
 };
@@ -500,7 +500,7 @@ pub fn commit(plan: LocalPlan) -> Result<ServerProfile> {
             .host_key_fingerprint
             .as_deref()
             .ok_or_else(stale)?;
-        if confirm_pin(&plan.profile.host, plan.profile.port, fp)? != line {
+        if reconfirm_pin(&plan.profile.host, plan.profile.port, fp, &line)? != line {
             return Err(stale());
         }
         if let Some(expected) = plan.identity {

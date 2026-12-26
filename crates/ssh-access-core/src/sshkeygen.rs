@@ -121,19 +121,22 @@ pub struct KeygenOutput {
     pub stderr: String,
 }
 
-/// Запускает `ssh-keygen` с готовым набором аргументов.
-///
-/// Команда запускается напрямую, без оболочки: аргументы не интерпретируются.
-pub fn run_keygen(binary: &Path, args: &[String]) -> Result<KeygenOutput> {
+/// Direct, noninteractive OpenSSH child. Never attach a console to GUI tasks.
+pub fn background_command(binary: &Path) -> Command {
     let mut command = Command::new(binary);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
-    let output = command
+    command.stdin(Stdio::null());
+    command
+}
+
+/// Запускает `ssh-keygen` с готовым набором аргументов.
+pub fn run_keygen(binary: &Path, args: &[String]) -> Result<KeygenOutput> {
+    let output = background_command(binary)
         .args(args)
-        .stdin(Stdio::null())
         .output()
         .map_err(|err| CoreError::io(format!("не удалось запустить ssh-keygen: {err}")))?;
 

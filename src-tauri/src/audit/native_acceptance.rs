@@ -1,0 +1,279 @@
+//! Hosted CI acceptance test for the production Keychain and DPAPI protectors.
+
+#[cfg(all(not(test), any(target_os = "macos", windows)))]
+#[allow(dead_code)]
+mod vault;
+
+fn main() {
+    #[cfg(all(not(test), any(target_os = "macos", windows)))]
+    acceptance::run();
+    #[cfg(not(all(not(test), any(target_os = "macos", windows))))]
+    panic!("native-vault requires a hosted macOS or Windows job and cargo run --example");
+}
+
+#[cfg(all(not(test), any(target_os = "macos", windows)))]
+mod acceptance {
+    use super::vault::{Session, VaultError};
+    use std::{
+        env, fs,
+        io::{self, Read, Write},
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+    };
+
+    const INITIAL: &[u8] = b"native-vault synthetic initial snapshot";
+    const UPDATED: &[u8] = b"native-vault synthetic updated snapshot";
+    const STALE_UPDATE: &[u8] = b"native-vault rejected stale update";
+    const DIR_PREFIX: &str = "native-vault-";
+    const DATA_FILE: &str = "access-audits.vault";
+
+    pub(super) fn run() {
+        for (variable, expected) in [
+            ("GITHUB_ACTIONS", "true"),
+            ("RUNNER_ENVIRONMENT", "github-hosted"),
+            ("SSH_ACCESS_NATIVE_VAULT", "1"),
+        ] {
+            assert_eq!(
+                env::var(variable).as_deref(),
+                Ok(expected),
+                "{variable} must opt in"
+            );
+        }
+        let runner_temp = required_path("RUNNER_TEMP");
+        let protector = Protector::checked(&runner_temp);
+
+        let mut args = env::args_os().skip(1);
+        if let Some(mode) = args.next() {
+            let root = PathBuf::from(args.next().expect("missing fixture directory"))
+                .canonicalize()
+                .expect("resolve fixture directory");
+            assert_eq!(root.parent(), Some(runner_temp.as_path()));
+            assert!(root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(DIR_PREFIX)));
+            let revision = args.next().expect("missing fixture revision");
+            let revision = revision.to_str().expect("fixture revision must be UTF-8");
+            assert!(args.next().is_none(), "unexpected fixture argument");
+            match mode.to_str() {
+                Some("stale-client") => stale_client(&root, revision),
+                Some("read-updated") => {
+                    assert_snapshot(&mut Session::default(), &root, UPDATED, revision)
+                }
+                _ => panic!("unknown native vault fixture mode"),
+            }
+            return;
+        }
+
+        let temp = tempfile::Builder::new()
+            .prefix(DIR_PREFIX)
+            .tempdir_in(runner_temp)
+            .expect("create isolated fixture directory");
+        let root = temp.path();
+        let container = root.join(DATA_FILE);
+        let mut session = Session::default();
+        assert_eq!(session.load(root), Ok(None));
+        let initial_revision = session
+            .save(root, None, INITIAL)
+            .expect("save initial fixture");
+        assert_encrypted(&container, INITIAL);
+
+        // The second process reads this revision independently before the first saves.
+        let mut stale = child("stale-client", root, &initial_revision)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start stale writer");
+        let mut ready = [0];
+        stale
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .expect("wait for second reader");
+        assert_eq!(ready, [1]);
+        let updated_revision = session
+            .save(root, Some(&initial_revision), UPDATED)
+            .expect("save newer revision");
+        assert_ne!(updated_revision, initial_revision);
+        stale
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&[1])
+            .expect("release stale writer");
+        assert!(stale.wait().expect("wait for stale result").success());
+
+        let encrypted = assert_encrypted(&container, UPDATED);
+        assert_snapshot(&mut session, root, UPDATED, &updated_revision);
+
+        // Warm the Keychain session after the item creation timestamp has passed.
+        #[cfg(target_os = "macos")]
+        {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            session.reset();
+            assert_snapshot(&mut session, root, UPDATED, &updated_revision);
+        }
+        let restore = protector.make_unavailable(root);
+        let unavailable_read = session.load(root);
+        let unavailable_save = session.save(root, Some(&updated_revision), STALE_UPDATE);
+        let unavailable_clear = session.clear(root, Some(&updated_revision));
+        restore();
+
+        assert_eq!(unavailable_read, Err(VaultError::Unavailable));
+        assert_eq!(unavailable_save, Err(VaultError::Unavailable));
+        assert_eq!(unavailable_clear, Err(VaultError::Unavailable));
+        assert_eq!(
+            fs::read(&container).expect("read preserved ciphertext"),
+            encrypted
+        );
+
+        assert_snapshot(&mut session, root, UPDATED, &updated_revision);
+        assert!(child("read-updated", root, &updated_revision)
+            .status()
+            .expect("start recovery reader")
+            .success());
+        session
+            .clear(root, Some(&updated_revision))
+            .expect("clear recovered fixture");
+        assert_eq!(Session::default().load(root), Ok(None));
+        assert!(!container
+            .try_exists()
+            .expect("check that ciphertext was removed"));
+        println!("Native vault acceptance passed");
+    }
+
+    fn stale_client(root: &Path, revision: &str) {
+        let mut session = Session::default();
+        assert_snapshot(&mut session, root, INITIAL, revision);
+        let mut stdout = io::stdout();
+        stdout
+            .write_all(&[1])
+            .expect("notify parent of observed revision");
+        stdout.flush().expect("flush fixture notification");
+        let mut ready = [0];
+        io::stdin()
+            .read_exact(&mut ready)
+            .expect("wait for the newer revision");
+        assert_eq!(ready, [1]);
+        assert_eq!(
+            session.save(root, Some(revision), STALE_UPDATE),
+            Err(VaultError::Conflict)
+        );
+    }
+
+    fn assert_snapshot(session: &mut Session, root: &Path, expected: &[u8], revision: &str) {
+        let (actual, actual_revision) = session
+            .load(root)
+            .expect("open fixture vault")
+            .expect("fixture exists");
+        assert_eq!(actual, expected);
+        assert_eq!(actual_revision, revision);
+    }
+
+    fn assert_encrypted(path: &Path, plaintext: &[u8]) -> Vec<u8> {
+        let bytes = fs::read(path).expect("read fixture ciphertext");
+        assert!(bytes.len() > plaintext.len());
+        assert!(!bytes
+            .windows(plaintext.len())
+            .any(|window| window == plaintext));
+        bytes
+    }
+
+    fn child(mode: &str, root: &Path, revision: &str) -> Command {
+        let mut command = Command::new(env::current_exe().expect("locate fixture executable"));
+        command.arg(mode).arg(root).arg(revision);
+        command
+    }
+
+    fn required_path(variable: &str) -> PathBuf {
+        PathBuf::from(env::var_os(variable).expect("missing fixture path"))
+            .canonicalize()
+            .expect("resolve fixture path")
+    }
+
+    #[cfg(target_os = "macos")]
+    struct Protector(PathBuf);
+
+    #[cfg(target_os = "macos")]
+    impl Protector {
+        fn checked(runner_temp: &Path) -> Self {
+            use security_framework_sys::keychain::SecKeychainSetUserInteractionAllowed;
+
+            assert_eq!(unsafe { SecKeychainSetUserInteractionAllowed(0) }, 0);
+            let path = required_path("SSH_ACCESS_TEST_KEYCHAIN");
+            assert!(path.starts_with(runner_temp) && path != runner_temp);
+            assert!(path.is_file());
+            for operation in ["default-keychain", "list-keychains"] {
+                let result = Command::new("/usr/bin/security")
+                    .args([operation, "-d", "user"])
+                    .output()
+                    .expect("inspect the fixture Keychain configuration");
+                assert!(result.status.success());
+                let output =
+                    std::str::from_utf8(&result.stdout).expect("read Keychain configuration");
+                let listed = output
+                    .trim()
+                    .strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'))
+                    .expect("expected exactly one fixture Keychain");
+                assert!(!listed.contains(['"', '\n', '\r']));
+                assert_eq!(
+                    Path::new(listed)
+                        .canonicalize()
+                        .expect("resolve Keychain configuration"),
+                    path
+                );
+            }
+            Self(path)
+        }
+
+        fn make_unavailable(&self, _: &Path) -> impl FnOnce() + '_ {
+            let password =
+                env::var_os("SSH_ACCESS_TEST_PASSWORD").expect("missing fixture Keychain password");
+            assert!(Command::new("/usr/bin/security")
+                .arg("lock-keychain")
+                .arg(&self.0)
+                .stderr(Stdio::null())
+                .status()
+                .expect("lock the fixture Keychain")
+                .success());
+            move || {
+                assert!(Command::new("/usr/bin/security")
+                    .args(["unlock-keychain", "-p"])
+                    .arg(password)
+                    .arg(&self.0)
+                    .stderr(Stdio::null())
+                    .status()
+                    .expect("unlock the fixture Keychain")
+                    .success());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    struct Protector;
+
+    #[cfg(windows)]
+    impl Protector {
+        fn checked(_: &Path) -> Self {
+            Self
+        }
+
+        fn make_unavailable(&self, root: &Path) -> impl FnOnce() {
+            const INVALID_WRAPPER: &[u8] = b"invalid synthetic DPAPI wrapper";
+            let path = root.join("access-audits.dpapi");
+            let wrapped = fs::read(&path).expect("read the fixture DPAPI wrapper");
+            assert!(!wrapped.is_empty());
+            fs::write(&path, INVALID_WRAPPER).expect("damage the fixture DPAPI wrapper");
+            move || {
+                let after = fs::read(&path);
+                fs::write(path, wrapped).expect("restore the fixture DPAPI wrapper");
+                assert_eq!(
+                    after.expect("read preserved DPAPI wrapper"),
+                    INVALID_WRAPPER
+                );
+            }
+        }
+    }
+}

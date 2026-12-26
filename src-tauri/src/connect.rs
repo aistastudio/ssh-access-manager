@@ -4,8 +4,11 @@
 //! сетевой ответ сам по себе не подтверждает личность сервера, а неожиданная
 //! смена ключа хоста блокирует передачу учётных данных.
 
+#[cfg(windows)]
+use crate::host_probe::{revoked_key_type, scan_host_keys};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(any(not(windows), test))]
 use std::process::Command;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -74,11 +77,13 @@ pub struct HostKeyObservation {
     pub changed: bool,
     /// Все наблюдённые ключи сервера: тип и отпечаток.
     pub observed_fingerprints: Vec<String>,
+    /// Все дополнительные типы удалось проверить или исключить.
+    pub scan_complete: bool,
     /// Пояснение: сетевой ответ не подтверждает личность сервера.
     pub note: String,
 }
 
-/// Наблюдает ключ сервера через `ssh-keyscan` и сверяет его с `known_hosts`.
+/// Получает публичные ключи до входа и сверяет их с `known_hosts`.
 #[tauri::command]
 pub async fn observe_host_key(host: String, port: u16) -> Result<HostKeyObservation> {
     crate::blocking(move || observe(&host, port)).await
@@ -106,7 +111,18 @@ fn observe_inner(host: &str, port: u16) -> Result<HostKeyObservation> {
     let known_entries = hostkey::parse_known_hosts(&known_content);
     let known = hostkey::lookup(&known_entries, host, port);
 
-    let observed_keys = scan_host_keys(host, port);
+    #[cfg(windows)]
+    let (observed_keys, scan_complete) = {
+        let scan = scan_host_keys(
+            host,
+            port,
+            &required_key_types(&known_entries, &known),
+            None,
+        )?;
+        (scan.keys, scan.complete)
+    };
+    #[cfg(not(windows))]
+    let (observed_keys, scan_complete) = (scan_host_keys(host, port, None)?, true);
     // Предпочтительный тип — ed25519, иначе первый доступный.
     let preferred = observed_keys
         .iter()
@@ -137,6 +153,7 @@ fn observe_inner(host: &str, port: u16) -> Result<HostKeyObservation> {
                 known_before: known.found,
                 known_fingerprints: known.fingerprints,
                 changed,
+                scan_complete,
                 observed_fingerprints: observed_keys
                     .iter()
                     .map(|(kind, blob)| format!("{kind} {}", fingerprint_of_blob(blob)))
@@ -152,6 +169,7 @@ fn observe_inner(host: &str, port: u16) -> Result<HostKeyObservation> {
             known_before: known.found,
             known_fingerprints: known.fingerprints,
             changed: false,
+            scan_complete,
             observed_fingerprints: Vec::new(),
             note: "Ключ сервера получить не удалось: проверьте достижимость узла и порта."
                 .to_string(),
@@ -159,13 +177,14 @@ fn observe_inner(host: &str, port: u16) -> Result<HostKeyObservation> {
     }
 }
 
-/// Наблюдает все ключи сервера: сервер отдаёт несколько типов, и сверять их
-/// нужно с записями того же типа.
-fn scan_host_keys(host: &str, port: u16) -> Vec<(String, Vec<u8>)> {
-    let Ok(binary) = ssh_access_core::sshkeygen::locate_keyscan() else {
-        return Vec::new();
-    };
-    let Ok(output) = Command::new(&binary)
+#[cfg(not(windows))]
+fn scan_host_keys(host: &str, port: u16, types: Option<&str>) -> Result<Vec<(String, Vec<u8>)>> {
+    let binary = ssh_access_core::sshkeygen::locate_keyscan()?;
+    let mut command = Command::new(&binary);
+    if let Some(types) = types {
+        command.args(["-t", types]);
+    }
+    let output = command
         .arg("-T")
         .arg("5")
         .arg("-p")
@@ -174,9 +193,7 @@ fn scan_host_keys(host: &str, port: u16) -> Vec<(String, Vec<u8>)> {
         .arg(host)
         .env_clear()
         .output()
-    else {
-        return Vec::new();
-    };
+        .map_err(|_| CoreError::io("Не удалось запустить ssh-keyscan."))?;
 
     let text = String::from_utf8_lossy(&output.stdout).to_string();
     let mut keys: Vec<(String, Vec<u8>)> = Vec::new();
@@ -195,7 +212,48 @@ fn scan_host_keys(host: &str, port: u16) -> Vec<(String, Vec<u8>)> {
             keys.push((key_type, decoded));
         }
     }
-    keys
+    Ok(keys)
+}
+
+#[cfg(not(windows))]
+fn keyscan_type(kind: &str) -> Option<&'static str> {
+    match kind {
+        "ssh-rsa" => Some("rsa"),
+        "ssh-ed25519" => Some("ed25519"),
+        "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521" => Some("ecdsa"),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn keyscan_types(
+    entries: &[hostkey::KnownHostEntry],
+    known: &hostkey::HostKeyLookup,
+    hint: &str,
+) -> Option<String> {
+    use std::collections::BTreeSet;
+
+    // Each type creates a pre-auth connection. Rechecking an existing pin
+    // requires its type and every type that can conflict with known_hosts.
+    // Use discovery when a relevant entry has an unfamiliar type.
+    let mut types = BTreeSet::from([keyscan_type(hint)?]);
+    for entry in entries
+        .iter()
+        .filter(|entry| known.lines.contains(&entry.line))
+    {
+        let kind = match entry.marker.as_deref() {
+            None => &entry.key_type,
+            Some("revoked") => {
+                // Revocation matches the blob fingerprint even if its label is wrong.
+                let len = u32::from_be_bytes(entry.blob.get(..4)?.try_into().ok()?) as usize;
+                let wire = entry.blob.get(4..4_usize.checked_add(len)?)?;
+                std::str::from_utf8(wire).ok()?
+            }
+            _ => continue,
+        };
+        types.insert(keyscan_type(kind)?);
+    }
+    Some(types.into_iter().collect::<Vec<_>>().join(","))
 }
 
 /// Формирует инструкцию владельцу сервера с открытой частью ключа.
@@ -231,15 +289,34 @@ fn conflict(
                     .any(|e| e.marker.is_none() && e.key_type == *kind && e.blob == *blob))
     })
 }
+
+#[cfg(windows)]
+fn required_key_types(
+    entries: &[hostkey::KnownHostEntry],
+    known: &hostkey::HostKeyLookup,
+) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|entry| known.lines.contains(&entry.line))
+        .filter_map(|entry| match entry.marker.as_deref() {
+            None => Some(entry.key_type.clone()),
+            Some("revoked") => revoked_key_type(&entry.blob),
+            _ => None,
+        })
+        .collect()
+}
+
 pub fn pin_path(p: &ServerProfile) -> PathBuf {
+    pin_path_for_target(
+        &p.host,
+        p.port,
+        p.host_key_fingerprint.as_deref().unwrap_or(""),
+    )
+}
+fn pin_path_for_target(host: &str, port: u16, fp: &str) -> PathBuf {
     app_paths().data_dir.join(format!(
         "host-{}",
-        content_hash(&format!(
-            "{}:{}:{}",
-            p.host,
-            p.port,
-            p.host_key_fingerprint.as_deref().unwrap_or("")
-        ))
+        content_hash(&format!("{host}:{port}:{fp}"))
     ))
 }
 fn host_token(host: &str, port: u16) -> String {
@@ -256,18 +333,54 @@ fn changed() -> CoreError {
     )
 }
 pub fn confirm_pin(host: &str, port: u16, fp: &str) -> Result<String> {
+    confirm_pin_with_hint(host, port, fp, None)
+}
+pub(crate) fn reconfirm_pin(host: &str, port: u16, fp: &str, line: &str) -> Result<String> {
+    confirm_pin_with_hint(host, port, fp, Some(line))
+}
+fn confirm_pin_with_hint(host: &str, port: u16, fp: &str, line: Option<&str>) -> Result<String> {
     ssh_access_core::sshconfig::validate::validate_host_name(host)?;
     ssh_access_core::sshconfig::validate::validate_port(port)?;
-    Attempt::host(Kind::Pin, host, port)?.run(|| match_pin(host, port, fp))
+    Attempt::host(Kind::Pin, host, port)?.run(|| match_pin(host, port, fp, line))
 }
-fn match_pin(host: &str, port: u16, fp: &str) -> Result<String> {
+fn match_pin(
+    host: &str,
+    port: u16,
+    fp: &str,
+    #[cfg_attr(windows, allow(unused_variables))] line: Option<&str>,
+) -> Result<String> {
     if !crate::audit::fingerprint(fp) {
         return Err(changed());
     }
     let entries =
         hostkey::parse_known_hosts(&read_optional(&app_paths().known_hosts)?.unwrap_or_default());
     let known = hostkey::lookup(&entries, host, port);
-    let keys = scan_host_keys(host, port);
+    if known.revoked.iter().any(|revoked| revoked == fp) {
+        return Err(changed());
+    }
+    #[cfg(windows)]
+    let keys = scan_host_keys(host, port, &required_key_types(&entries, &known), Some(fp))?.keys;
+    #[cfg(not(windows))]
+    let keys = {
+        let local = if line.is_none() {
+            read_optional(&pin_path_for_target(host, port, fp))?
+        } else {
+            None
+        };
+        let pins = hostkey::parse_known_hosts(line.or(local.as_deref()).unwrap_or_default());
+        let mut candidates = pins
+            .iter()
+            .filter(|e| e.patterns == [host_token(host, port)])
+            .chain(entries.iter().filter(|e| known.lines.contains(&e.line)));
+        let hint = candidates.find(|e| e.marker.is_none() && e.fingerprint_sha256() == fp);
+        let types = hint.and_then(|e| keyscan_types(&entries, &known, &e.key_type));
+        scan_host_keys(host, port, types.as_deref())?
+    };
+    if keys.is_empty() {
+        return Err(CoreError::io(
+            "Ключ сервера получить не удалось: проверьте достижимость узла и порта.",
+        ));
+    }
     if conflict(&entries, &known, &keys) {
         return Err(changed());
     }
@@ -620,6 +733,37 @@ mod tests {
     use super::*;
     use ssh_access_core::connect::LoginMethod;
 
+    #[cfg(not(windows))]
+    #[test]
+    fn pin_rescan_keeps_types_needed_for_conflict_and_revocation_checks() {
+        let host = "127.0.0.1";
+        let port = 2222;
+        let token = host_token(host, port);
+        let entries = hostkey::parse_known_hosts(&format!(
+            "{token} ssh-rsa YWJj\n{token} sk-ssh-ed25519@openssh.com YWJj\n"
+        ));
+        let known = hostkey::lookup(&entries[..1], host, port);
+        assert_eq!(
+            keyscan_types(&entries, &known, "ssh-ed25519").as_deref(),
+            Some("ed25519,rsa")
+        );
+        let known = hostkey::lookup(&entries, host, port);
+        assert!(keyscan_types(&entries, &known, "ssh-ed25519").is_none());
+
+        let kind = b"ecdsa-sha2-nistp256";
+        let mut blob = (kind.len() as u32).to_be_bytes().to_vec();
+        blob.extend_from_slice(kind);
+        let entries = hostkey::parse_known_hosts(&format!(
+            "@revoked {token} ssh-ed25519 {}\n",
+            BASE64.encode(blob)
+        ));
+        let known = hostkey::lookup(&entries, host, port);
+        assert_eq!(
+            keyscan_types(&entries, &known, "ssh-ed25519").as_deref(),
+            Some("ecdsa,ed25519")
+        );
+    }
+
     #[test]
     fn malformed_host_fingerprint_is_logged_and_rejected_before_io() {
         let _guard = crate::test_support::ENV_LOCK.blocking_lock();
@@ -858,12 +1002,21 @@ mod smoke {
         let plan = crate::connect::connection_plan(draft.clone()).expect("план");
         assert!(plan.command.contains("alex@192.0.2.10"));
 
-        // Наблюдение ключа сервера: сетевой вызов может не удаться, но команда
-        // должна вернуть результат, а не ошибку.
-        let observation = crate::connect::observe_host_key("127.0.0.1".into(), 22)
-            .await
-            .expect("наблюдение");
-        assert!(observation.note.len() > 10);
+        // The Windows probe reports an unavailable local SSH service as an
+        // actionable IPC error. Never assume that the test host runs sshd.
+        match crate::connect::observe_host_key("127.0.0.1".into(), 22).await {
+            Ok(observation) => assert!(observation.note.len() > 10),
+            #[cfg(windows)]
+            Err(error) => {
+                assert!(matches!(
+                    error.code,
+                    ssh_access_core::ErrorCode::Io | ssh_access_core::ErrorCode::Unsupported
+                ));
+                assert!(error.message.len() > 10);
+            }
+            #[cfg(not(windows))]
+            Err(error) => panic!("наблюдение: {error}"),
+        }
 
         // Доверие и шаги первого контакта.
         let profile = ServerProfile::from_draft(&draft, "id".into(), "home".into());

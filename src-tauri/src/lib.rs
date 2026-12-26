@@ -14,6 +14,8 @@ mod commands;
 mod connect;
 mod fonts;
 mod history;
+#[cfg(any(windows, test))]
+mod host_probe;
 mod import;
 mod install;
 mod keygen;

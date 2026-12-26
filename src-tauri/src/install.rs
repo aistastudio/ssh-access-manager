@@ -195,6 +195,15 @@ fn verify_login(p: &ServerProfile, private: Option<&Path>, run: Exchange) -> Res
             return Err(CoreError::invalid("Выберите ключ для проверки входа"));
         }
         let mut args = ssh_args(p, private)?;
+        #[cfg(windows)]
+        if private.is_none_or(|path| {
+            keys::read_private_header(path).is_some_and(|s| keys::is_encrypted_private_key(&s))
+        }) {
+            return Err(CoreError::new(
+                ErrorCode::Unsupported,
+                "Для входа с паролем или парольной фразой откройте внешний терминал.",
+            ));
+        }
         args.push("exec /usr/bin/id -un".to_string());
         let reply = run(&args, &[])?;
         verify_user(&reply, &p.user)
@@ -232,6 +241,10 @@ pub(crate) fn verify_draft_key(
         let encrypted =
             keys::read_private_header(private).is_some_and(|s| keys::is_encrypted_private_key(&s));
         let reply = if encrypted {
+            #[cfg(windows)]
+            return Err(CoreError::new(ErrorCode::Unsupported,
+                "Ключ защищён парольной фразой. Снимите флажок проверки входа и после сохранения откройте внешний терминал."));
+            #[cfg(not(windows))]
             terminal_exchange(&args, &[])?
         } else {
             batch_login(&args)?
@@ -243,8 +256,7 @@ pub(crate) fn verify_draft_key(
 
 fn batch_login(args: &[String]) -> Result<Vec<u8>> {
     use std::{
-        io::Read,
-        process::{Command, Stdio},
+        process::Stdio,
         time::{Duration, Instant},
     };
     let io = |e: std::io::Error| CoreError::io(e.to_string());
@@ -252,46 +264,87 @@ fn batch_login(args: &[String]) -> Result<Vec<u8>> {
     let exe = ssh_access_core::sshkeygen::windows_openssh("ssh.exe")?;
     #[cfg(not(windows))]
     let exe = "/usr/bin/ssh";
-    let mut cmd = Command::new(exe);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let mut child = cmd
-        .args(["-o", "BatchMode=yes"])
+    let mut child = ssh_access_core::sshkeygen::background_command(Path::new(&exe))
+        .args(["-o", "BatchMode=yes", "-o", "LogLevel=ERROR"])
         .args(args)
+        .env("LC_ALL", "C")
         .env_remove("SSH_AUTH_SOCK")
         .env_remove("SSH_ASKPASS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(io)?;
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().map_err(io)? {
-            if !status.success() {
-                return Err(CoreError::new(ErrorCode::AuthRejected,
-                    "Вход этим ключом не подтверждён. Проверьте логин, доступ к серверу и наличие ключа в authorized_keys."));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let timed_out = || CoreError::io("Сервер не подтвердил вход за 20 секунд.");
+    let result = (|| {
+        let stdout = read_ssh_pipe(child.stdout.take().expect("piped stdout"), 256).map_err(io)?;
+        let stderr = read_ssh_pipe(child.stderr.take().expect("piped stderr"), 8192).map_err(io)?;
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(io)? {
+                break status;
             }
-            let mut reply = Vec::new();
-            child
-                .stdout
-                .take()
-                .ok_or_else(unknown)?
-                .take(256)
-                .read_to_end(&mut reply)
+            if remaining().is_zero() {
+                return Err(timed_out());
+            }
+            std::thread::sleep(remaining().min(Duration::from_millis(50)));
+        };
+        if status.success() {
+            stdout
+                .recv_timeout(remaining())
+                .map_err(|_| timed_out())?
+                .map_err(io)
+        } else {
+            let diagnostics = stderr
+                .recv_timeout(remaining())
+                .map_err(|_| timed_out())?
                 .map_err(io)?;
-            return Ok(reply);
+            Err(batch_login_error(&diagnostics))
         }
-        if start.elapsed() >= Duration::from_secs(20) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(CoreError::io("Сервер не подтвердил вход за 20 секунд."));
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
+    result
+}
+
+fn read_ssh_pipe(
+    pipe: impl std::io::Read + Send + 'static,
+    limit: u64,
+) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let result = pipe.take(limit).read_to_end(&mut bytes).map(|_| bytes);
+        let _ = sender.send(result);
+    })?;
+    Ok(receiver)
+}
+
+fn batch_login_error(diagnostics: &[u8]) -> CoreError {
+    let details = String::from_utf8_lossy(diagnostics);
+    if details
+        .lines()
+        .any(|line| line == "Host key verification failed.")
+    {
+        return CoreError::new(
+            ErrorCode::HostKeyChanged,
+            "Ключ хоста не подтверждён, изменился или отозван. Сверьте его независимо.",
+        );
+    }
+    if details
+        .lines()
+        .any(|line| line.contains(": Permission denied (") && line.ends_with(")."))
+    {
+        return CoreError::new(
+            ErrorCode::AuthRejected,
+            "Вход этим ключом не подтверждён. Проверьте логин, доступ к серверу и наличие ключа в authorized_keys.",
+        );
+    }
+    CoreError::io("SSH-соединение прервалось до подтверждения входа. Проверьте адрес, порт и настройки сервера.")
 }
 
 fn verify_user(reply: &[u8], user: &str) -> Result<()> {
@@ -317,11 +370,11 @@ pub async fn apply_install_own_key(
 pub async fn verify_profile_login(alias: String) -> Result<ServerProfile> {
     crate::blocking(move || {
         let mut p = profile_by_alias(&alias)?;
-        verify_login(
-            &p,
-            p.identity_path.as_deref().map(Path::new),
-            terminal_exchange,
-        )?;
+        #[cfg(windows)]
+        let run: Exchange = |args, _| batch_login(args);
+        #[cfg(not(windows))]
+        let run = terminal_exchange;
+        verify_login(&p, p.identity_path.as_deref().map(Path::new), run)?;
         crate::changes::record_login(&mut p)?;
         Ok(p)
     })
@@ -340,6 +393,24 @@ mod tests {
         assert!(verify_user(b"alice\n", "alice").is_ok());
         assert!(verify_user(b"bob\n", "alice").is_err());
         assert!(verify_user(b"", "alice").is_err());
+    }
+
+    #[test]
+    fn batch_login_distinguishes_handshake_and_authentication_failures() {
+        assert_eq!(
+            batch_login_error(b"tester@127.0.0.1: Permission denied (publickey).\r\n").code,
+            ErrorCode::AuthRejected
+        );
+        assert_eq!(
+            batch_login_error(b"Host key verification failed.\r\n").code,
+            ErrorCode::HostKeyChanged
+        );
+        let transport = batch_login_error(
+            b"kex_exchange_identification: Connection closed by remote host\nprivate diagnostic",
+        );
+        assert_eq!(transport.code, ErrorCode::Io);
+        assert!(!transport.retryable);
+        assert!(!transport.message.contains("private diagnostic"));
     }
     #[cfg(unix)]
     #[test]
@@ -462,16 +533,6 @@ mod tests {
             &registry
         )
         .is_err());
-        let err = changes::checked_draft(
-            key_draft.clone(),
-            server_pin.clone(),
-            &expected,
-            None,
-            &registry,
-        )
-        .err()
-        .unwrap();
-        assert_eq!(err.code, ErrorCode::AuthRejected);
         assert!(changes::list_profiles().unwrap().is_empty());
         assert!(!ssh.join("known_hosts").exists());
         let preview = changes::prepare(Some(draft), None, Some((fp, line)), &registry).unwrap();
@@ -530,8 +591,16 @@ mod tests {
         let source = crate::import::read_host("imported").unwrap().source;
         let managed = crate::commands::app_paths().managed_config;
         let before = fs::read(&managed).unwrap();
-        let preview =
-            changes::checked_draft(key_draft, server_pin, &expected, Some(source), &local).unwrap();
+        let confirmed = confirm_pin(host, port, &server_pin.0).unwrap();
+        assert_eq!(confirmed, server_pin.1);
+        let preview = changes::checked_draft(
+            key_draft.clone(),
+            server_pin.clone(),
+            &expected,
+            Some(source),
+            &local,
+        )
+        .unwrap();
         assert_eq!(changes::list_profiles().unwrap().len(), 1);
         let imported = changes::commit(local.take(&preview.plan_id).unwrap()).unwrap();
         assert!(imported.last_checked_ms.is_some());
@@ -541,6 +610,33 @@ mod tests {
         assert!(ssh_args(&imported, None).is_ok());
         assert_eq!(imported.method, "key");
         assert!(!public.exists());
+
+        let uninstalled = ssh.join("uninstalled");
+        assert!(Command::new("/usr/bin/ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&uninstalled)
+            .status()
+            .unwrap()
+            .success());
+        let uninstalled_fingerprint = crate::keygen::inspect_identity(&uninstalled)
+            .unwrap()
+            .fingerprint;
+        let err = changes::checked_draft(
+            ConnectDraft {
+                method: LoginMethod::ExistingKey {
+                    identity_path: uninstalled.display().to_string(),
+                },
+                ..key_draft
+            },
+            server_pin,
+            &uninstalled_fingerprint,
+            None,
+            &local,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.code, ErrorCode::AuthRejected);
+        assert_eq!(changes::list_profiles().unwrap().len(), 2);
         use crate::history::{assert_logged, Status};
         assert_logged(Kind::Draft, Status::Failed, 2);
         assert_logged(Kind::Draft, Status::Done, 1);

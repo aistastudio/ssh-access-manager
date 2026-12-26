@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 #[derive(Serialize)]
 pub struct ImportedKey {
     path: String,
+    encrypted: bool,
     fingerprint: String,
     public_part: Option<PathBuf>,
 }
@@ -73,6 +74,8 @@ fn candidate(path: &Path) -> Result<ImportedKey> {
     let identity = inspect_identity(&private)?;
     Ok(ImportedKey {
         path: canonical.to_string_lossy().into_owned(),
+        encrypted: ssh_access_core::keys::read_private_header(&canonical)
+            .is_some_and(|s| ssh_access_core::keys::is_encrypted_private_key(&s)),
         fingerprint: identity.fingerprint,
         public_part: identity
             .public_line

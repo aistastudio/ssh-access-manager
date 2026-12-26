@@ -52,6 +52,8 @@ The app starts in Russian. Open the **⚙ Настройки** menu and choose *
 3. Select **Check host key**. For a new host, compare the SHA256 fingerprint with a value from your provider or administrator. Stop if the fingerprint has changed unexpectedly.
 4. Choose **Check sign-in and show plan**. Review the proposed changes before saving. From the server card, choose **Open in app** or **Open in terminal**.
 
+On Windows, the app checks host keys without opening a terminal. You can paste a single line of `ssh-keygen -lf` output from your administrator. If your key needs a passphrase or you use a password, review and save the profile after checking the host key, then sign in through an external terminal.
+
 ## Read an audit
 
 On a verified key-based profile, choose **Run security audit → Connect and audit**. The standard check reads the Linux account over a separate SSH connection. It needs non-interactive key authentication and `/usr/bin/python3` on the server. Elevated checks are optional.
