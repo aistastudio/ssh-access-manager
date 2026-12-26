@@ -4,6 +4,11 @@
 #[allow(dead_code)]
 mod vault;
 
+#[cfg(all(not(test), any(target_os = "macos", windows)))]
+mod receipt_sample;
+#[cfg(all(not(test), any(target_os = "macos", windows)))]
+mod receipts;
+
 fn main() {
     #[cfg(all(not(test), any(target_os = "macos", windows)))]
     acceptance::run();
@@ -14,6 +19,8 @@ fn main() {
 #[cfg(all(not(test), any(target_os = "macos", windows)))]
 mod acceptance {
     use super::vault::{Session, Transcript, VaultError};
+    use super::{receipt_sample::receipt, receipts::ReceiptStore};
+    use ssh_access_core::access_plan::recovery::{ObservedContent, RecoveryObservation};
     use std::{
         env, fs,
         io::{self, Read, Write},
@@ -63,6 +70,17 @@ mod acceptance {
                 Some("read-updated") => {
                     assert_snapshot(&mut Session::default(), &root, UPDATED, revision);
                     assert_transcript(&root.join(TRANSCRIPT_DIR));
+                    let expected = receipt("native-access-plan", 7);
+                    let mut store = ReceiptStore::default();
+                    assert_eq!(
+                        store.references(&root).unwrap(),
+                        [expected.reference().clone()]
+                    );
+                    assert_eq!(
+                        store.load(&root, expected.reference()).unwrap(),
+                        Some(expected.clone())
+                    );
+                    assert_eq!(store.insert(&root, &expected), Err(VaultError::Conflict));
                 }
                 _ => panic!("unknown native vault fixture mode"),
             }
@@ -135,10 +153,76 @@ mod acceptance {
         assert_snapshot(&mut session, root, UPDATED, &updated_revision);
         let transcript_dir = root.join(TRANSCRIPT_DIR);
         prepare_transcript(&transcript_dir);
+
+        let operation = receipt("native-access-plan", 7);
+        ReceiptStore::default()
+            .insert(root, &operation)
+            .expect("save encrypted receipt");
+        let receipts_dir = root.join("access-receipts");
+        let receipt_path = receipts_dir.join(DATA_FILE);
+        let sealed = assert_encrypted(&receipt_path, operation.reference().id.as_bytes());
+        let restore_receipts = protector.make_unavailable(&receipts_dir);
+        let locked = ReceiptStore::default().references(root);
+        restore_receipts();
+        assert_eq!(locked, Err(VaultError::Unavailable));
+        assert_eq!(fs::read(&receipt_path).unwrap(), sealed);
+
         assert!(child("read-updated", root, &updated_revision)
             .status()
             .expect("start recovery reader")
             .success());
+        // Check the production protector through a protected update, a stale
+        // cleanup request and deletion of the last eligible checkpoint.
+        let mut store = ReceiptStore::default();
+        let reference = operation.reference();
+        let (checkpoint, rev) = store.load_versioned(root, reference).unwrap().unwrap();
+        let now = 20_000;
+        let due = now + 365 * 86_400_000;
+        store
+            .record_assessment(
+                root,
+                &checkpoint,
+                &rev,
+                RecoveryObservation {
+                    reference,
+                    status: "committed",
+                    content: ObservedContent::Present([7; 32]),
+                    fresh_from_ms: now - 1,
+                    now_ms: now,
+                    login: None,
+                    candidate: None,
+                },
+            )
+            .unwrap();
+        assert!(store
+            .plan_cleanup(root, due - 1)
+            .unwrap()
+            .candidates()
+            .is_empty());
+        let stale_plan = store.plan_cleanup(root, due).unwrap();
+        assert_eq!(stale_plan.candidates(), std::slice::from_ref(reference));
+        ReceiptStore::default()
+            .set_investigation_hold(root, reference, true)
+            .unwrap();
+        assert_eq!(
+            store.apply_cleanup(root, &stale_plan, due),
+            Err(VaultError::Conflict)
+        );
+        assert!(store
+            .plan_cleanup(root, due)
+            .unwrap()
+            .candidates()
+            .is_empty());
+        store
+            .set_investigation_hold(root, reference, false)
+            .unwrap();
+        let plan = store.plan_cleanup(root, due).unwrap();
+        assert_eq!(
+            store.apply_cleanup(root, &plan, due).unwrap(),
+            [reference.clone()]
+        );
+        assert!(ReceiptStore::default().references(root).unwrap().is_empty());
+        assert_encrypted(&receipt_path, reference.id.as_bytes());
         session
             .clear(root, Some(&updated_revision))
             .expect("clear recovered fixture");

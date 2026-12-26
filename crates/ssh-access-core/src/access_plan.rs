@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::connect::Target;
@@ -13,12 +13,15 @@ use crate::hostkey::{HostTrust, TrustStatus};
 use crate::sshconfig::validate;
 use crate::{CoreError, ErrorCode, Result};
 
+pub mod recovery;
+
 const VALIDITY: Duration = Duration::from_secs(600);
 
 pub type Sha256Digest = [u8; 32];
 pub type ConfirmationNonce = [u8; 16];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum FileVersion {
     Absent,
     Present {
@@ -30,7 +33,8 @@ pub enum FileVersion {
 
 /// Снимок от доверенного сборщика. Непроверенный файл отсутствует в карте,
 /// проверенное отсутствие файла представлено `FileVersion::Absent`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AccessSnapshot {
     /// SSH-адрес, порт и обязательное имя учётки оператора.
     pub endpoint: Target,
@@ -49,7 +53,7 @@ pub struct AccessSnapshot {
     pub files: BTreeMap<String, FileVersion>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChangeKind {
     Addition,
     Tightening,
@@ -59,14 +63,15 @@ pub enum ChangeKind {
 }
 
 /// Проверки после будущего применения, помимо сверки желаемых версий файлов.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SuccessCheck {
     IndependentSshLogin,
     EffectiveSshPolicy,
     EffectiveSudoPolicy,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AccessPlanDraft {
     /// Уникальный идентификатор, выданный доверенной стороной Rust.
     pub id: String,
@@ -78,7 +83,8 @@ pub struct AccessPlanDraft {
     pub success_checks: BTreeSet<SuccessCheck>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanReference {
     pub id: String,
     pub digest: Sha256Digest,
@@ -117,55 +123,9 @@ pub struct AccessPlan {
 impl AccessPlan {
     /// Готовит план на 10 минут по Unix-времени и монотонным часам.
     pub fn prepare(draft: AccessPlanDraft, now: PlanTime) -> Result<Self> {
-        validate_label(&draft.id)?;
-        validate_label(&draft.initiator)?;
-        validate::validate_host_name(&draft.before.endpoint.host)?;
-        validate::validate_port(draft.before.endpoint.port)?;
-        validate::validate_user(draft.before.endpoint.user.as_deref().unwrap_or_default())?;
-        validate::validate_user(&draft.before.account)?;
-        let fingerprint = &draft.before.observed_host_fingerprint;
-        if draft.before.host_trust.status != TrustStatus::Verified
-            || draft.before.host_trust.fingerprint.as_ref() != Some(fingerprint)
-            || !fingerprint.strip_prefix("SHA256:").is_some_and(|value| {
-                STANDARD_NO_PAD
-                    .decode(value)
-                    .is_ok_and(|bytes| bytes.len() == 32)
-            })
-        {
-            return Err(CoreError::invalid(
-                "нужен подтверждённый ключ целевого сервера",
-            ));
-        }
-        for id in draft.before.files.keys() {
-            validate_label(id)?;
-        }
-        if draft.desired_files.is_empty()
-            || !draft.desired_files.iter().all(|(id, desired)| {
-                draft
-                    .before
-                    .files
-                    .get(id)
-                    .is_some_and(|before| before != desired)
-            })
-        {
-            return Err(CoreError::invalid(
-                "для каждого изменения нужна исходная и новая версия",
-            ));
-        }
-
-        let expires_at_ms = now
-            .unix_ms
-            .checked_add(VALIDITY.as_secs() * 1_000)
-            .ok_or_else(|| CoreError::invalid("недопустимый срок действия плана"))?;
-        let encoded = serde_json::to_vec(&(&draft, now.unix_ms, expires_at_ms))
-            .map_err(|_| CoreError::invalid("не удалось подготовить представление плана"))?;
-        let mut digest = Sha256::new();
-        digest.update(b"ssh-access-core/access-plan/v1\0");
-        digest.update(encoded);
-        let reference = PlanReference {
-            id: draft.id.clone(),
-            digest: digest.finalize().into(),
-        };
+        validate_draft(&draft)?;
+        let expires_at_ms = expiry(now.unix_ms)?;
+        let reference = plan_reference(&draft, now.unix_ms, expires_at_ms)?;
         Ok(Self {
             draft,
             reference,
@@ -294,6 +254,72 @@ impl AccessPlan {
         self.nonce = None;
         Err(stale())
     }
+}
+
+fn validate_draft(draft: &AccessPlanDraft) -> Result<()> {
+    validate_label(&draft.id)?;
+    validate_label(&draft.initiator)?;
+    validate::validate_host_name(&draft.before.endpoint.host)?;
+    validate::validate_port(draft.before.endpoint.port)?;
+    validate::validate_user(draft.before.endpoint.user.as_deref().unwrap_or_default())?;
+    validate::validate_user(&draft.before.account)?;
+    let fingerprint = &draft.before.observed_host_fingerprint;
+    if draft.before.host_trust.status != TrustStatus::Verified
+        || draft.before.host_trust.fingerprint.as_ref() != Some(fingerprint)
+        || !valid_fingerprint(fingerprint)
+    {
+        return Err(CoreError::invalid(
+            "нужен подтверждённый ключ целевого сервера",
+        ));
+    }
+    for id in draft.before.files.keys() {
+        validate_label(id)?;
+    }
+    if draft.desired_files.is_empty()
+        || !draft.desired_files.iter().all(|(id, desired)| {
+            draft
+                .before
+                .files
+                .get(id)
+                .is_some_and(|before| before != desired)
+        })
+    {
+        return Err(CoreError::invalid(
+            "для каждого изменения нужна исходная и новая версия",
+        ));
+    }
+    Ok(())
+}
+
+fn valid_fingerprint(fingerprint: &str) -> bool {
+    fingerprint.strip_prefix("SHA256:").is_some_and(|value| {
+        value.len() == 43
+            && STANDARD_NO_PAD
+                .decode(value)
+                .is_ok_and(|bytes| bytes.len() == 32)
+    })
+}
+
+fn expiry(created_at_ms: u64) -> Result<u64> {
+    created_at_ms
+        .checked_add(VALIDITY.as_secs() * 1_000)
+        .ok_or_else(|| CoreError::invalid("недопустимый срок действия плана"))
+}
+
+fn plan_reference(
+    draft: &AccessPlanDraft,
+    created_at_ms: u64,
+    expires_at_ms: u64,
+) -> Result<PlanReference> {
+    let encoded = serde_json::to_vec(&(draft, created_at_ms, expires_at_ms))
+        .map_err(|_| CoreError::invalid("не удалось подготовить представление плана"))?;
+    let mut digest = Sha256::new();
+    digest.update(b"ssh-access-core/access-plan/v1\0");
+    digest.update(encoded);
+    Ok(PlanReference {
+        id: draft.id.clone(),
+        digest: digest.finalize().into(),
+    })
 }
 
 fn validate_label(label: &str) -> Result<()> {

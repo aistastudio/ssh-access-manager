@@ -87,6 +87,27 @@ fn directory(dir: &Path, create: bool) -> Result<Option<PathBuf>> {
     Ok(Some(dir.canonicalize()?))
 }
 
+pub(super) fn private_child(root: &Path, name: &str, create: bool) -> Result<Option<PathBuf>> {
+    let Some(root) = directory(root, create)? else {
+        return Ok(None);
+    };
+    let path = root.join(name);
+    let Some(dir) = directory(&path, create)? else {
+        return Ok(None);
+    };
+    if dir != path {
+        return Err(Unavailable);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fs::metadata(&dir)?.mode() & 0o077 != 0 {
+            return Err(Unavailable);
+        }
+    }
+    Ok(Some(dir))
+}
+
 // Запрещаем переход по ссылкам непосредственно при открытии, в том числе если
 // ссылку поставили после предварительной проверки. O_NONBLOCK защищает от FIFO.
 fn open_options() -> OpenOptions {
@@ -248,12 +269,40 @@ fn sync_directory(dir: &Path) -> io::Result<()> {
 }
 
 fn atomic_write(dir: &Path, name: &str, data: &[u8], replace: bool) -> Result<()> {
+    publish(dir, name, data, replace, false)
+}
+
+fn publish(dir: &Path, name: &str, data: &[u8], replace: bool, strict: bool) -> Result<()> {
     let mut temp = tempfile::Builder::new()
         .prefix(".audit-")
         .tempfile_in(dir)?;
     temp.write_all(data)?;
     temp.as_file().sync_all()?;
     let path = dir.join(name);
+    #[cfg(windows)]
+    if strict {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, MOVEFILE_REPLACE_EXISTING,
+            MOVEFILE_WRITE_THROUGH,
+        };
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let source = temp.into_temp_path();
+        let from = wide(&source);
+        let to = wide(&path);
+        let mut flags = MOVEFILE_WRITE_THROUGH;
+        if replace {
+            flags |= MOVEFILE_REPLACE_EXISTING;
+        }
+        // Mirror tempfile::persist. A permanent vault must lose TEMPORARY.
+        unsafe { SetFileAttributesW(PCWSTR(from.as_ptr()), FILE_ATTRIBUTE_NORMAL) }
+            .map_err(|_| Unavailable)?;
+        // Same directory, closed and flushed temporary file, no copy fallback.
+        unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), flags) }
+            .map_err(|_| Unavailable)?;
+        return sync_directory(dir).map_err(|_| Unavailable);
+    }
     if replace {
         temp.persist(path).map_err(|_| Unavailable)?;
     } else {
@@ -264,6 +313,13 @@ fn atomic_write(dir: &Path, name: &str, data: &[u8], replace: bool) -> Result<()
                 Unavailable
             }
         })?;
+    }
+    // A visible receipt may survive a failed sync. Never authorize dispatch
+    // after that error. The caller must reload before any further operation.
+    if strict {
+        sync_directory(dir)?;
+        sync_directory(dir.parent().ok_or(Unavailable)?)?;
+        return Ok(());
     }
     // После persist новый файл уже доступен читателям. Сбой синхронизации
     // каталога не отменяет фиксацию и не должен менять результат CAS.
@@ -489,8 +545,8 @@ impl Session {
         }
     }
 
-    fn existing(&mut self, dir: &Path, aad: &[u8]) -> Result<Option<Existing>> {
-        let Some(bytes) = read_bounded(&dir.join(DATA_FILE), MAX_CIPHERTEXT)? else {
+    fn existing(&mut self, dir: &Path, aad: &[u8], limit: usize) -> Result<Option<Existing>> {
+        let Some(bytes) = read_bounded(&dir.join(DATA_FILE), limit)? else {
             return Ok(None);
         };
         if bytes.len() < OVERHEAD || !bytes.starts_with(FORMAT) {
@@ -507,14 +563,22 @@ impl Session {
     }
 
     pub(super) fn load(&mut self, dir: &Path) -> Result<Option<(Vec<u8>, String)>> {
-        let result = self.load_inner(dir);
+        self.load_bounded(dir, MAX_PLAINTEXT)
+    }
+
+    pub(super) fn load_bounded(
+        &mut self,
+        dir: &Path,
+        max_plaintext: usize,
+    ) -> Result<Option<(Vec<u8>, String)>> {
+        let result = self.load_inner(dir, max_plaintext.min(MAX_PLAINTEXT) + OVERHEAD);
         if result.is_err() {
             self.reset();
         }
         result
     }
 
-    fn load_inner(&mut self, dir: &Path) -> Result<Option<(Vec<u8>, String)>> {
+    fn load_inner(&mut self, dir: &Path, limit: usize) -> Result<Option<(Vec<u8>, String)>> {
         let dir = directory(dir, false)?;
         self.bind(dir.as_deref())?;
         let Some(dir) = dir else {
@@ -522,7 +586,7 @@ impl Session {
         };
         let _lock = Lock::acquire(&dir)?;
         Ok(self
-            .existing(&dir, &context(&dir))?
+            .existing(&dir, &context(&dir), limit)?
             .map(|mut current| (std::mem::take(&mut *current.plaintext), current.revision)))
     }
 
@@ -532,7 +596,20 @@ impl Session {
         expected: Option<&str>,
         plaintext: &[u8],
     ) -> Result<String> {
-        let result = self.save_inner(dir, expected, plaintext);
+        let result = self.save_inner(dir, expected, plaintext, false);
+        if result.is_err() {
+            self.reset();
+        }
+        result
+    }
+
+    pub(super) fn save_receipts(
+        &mut self,
+        dir: &Path,
+        expected: Option<&str>,
+        plaintext: &[u8],
+    ) -> Result<String> {
+        let result = self.save_inner(dir, expected, plaintext, true);
         if result.is_err() {
             self.reset();
         }
@@ -544,6 +621,7 @@ impl Session {
         dir: &Path,
         expected: Option<&str>,
         plaintext: &[u8],
+        strict: bool,
     ) -> Result<String> {
         if plaintext.len() > MAX_PLAINTEXT {
             return Err(Unavailable);
@@ -554,7 +632,7 @@ impl Session {
         self.bind(Some(&dir))?;
         let _lock = Lock::acquire(&dir)?;
         let aad = context(&dir);
-        let current = self.existing(&dir, &aad)?;
+        let current = self.existing(&dir, &aad, MAX_CIPHERTEXT)?;
         if current.as_ref().map(|current| current.revision.as_str()) != expected {
             return Err(Conflict);
         }
@@ -563,7 +641,7 @@ impl Session {
             None => self.key(&dir, &aad, true)?,
         };
         let bytes = encrypt(&key, &aad, plaintext)?;
-        atomic_write(&dir, DATA_FILE, &bytes, expected.is_some())?;
+        publish(&dir, DATA_FILE, &bytes, expected.is_some(), strict)?;
         Ok(revision(&bytes))
     }
 
@@ -584,7 +662,7 @@ impl Session {
             };
         };
         let _lock = Lock::acquire(&dir)?;
-        let current = self.existing(&dir, &context(&dir))?;
+        let current = self.existing(&dir, &context(&dir), MAX_CIPHERTEXT)?;
         if current.as_ref().map(|current| current.revision.as_str()) != expected {
             return Err(Conflict);
         }
@@ -982,7 +1060,7 @@ mod protector {
             )
         }
         .map_err(|_| Unavailable)?;
-        atomic_write(dir, KEY_FILE, output.bytes(MAX_WRAPPED)?, false)?;
+        publish(dir, KEY_FILE, output.bytes(MAX_WRAPPED)?, false, true)?;
         Ok(key)
     }
 }
@@ -1095,6 +1173,17 @@ pub(super) fn test_replace_key(dir: &Path) {
 }
 
 #[cfg(test)]
+pub(super) fn test_set_key(dir: &Path, key: [u8; 32]) -> Result<()> {
+    let key = Zeroizing::new(key);
+    let dir = directory(dir, false)?.ok_or(Unavailable)?;
+    protector::keys()
+        .lock()
+        .map_err(|_| Unavailable)?
+        .insert(revision(&context(&dir)), key);
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1121,6 +1210,32 @@ mod tests {
 
     fn account(dir: &Path) -> String {
         revision(&context(&dir.canonicalize().unwrap()))
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn receipt_is_published_without_temporary_attribute() {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("receipts");
+        let mut session = Session::default();
+        session.save_receipts(&dir, None, b"checkpoint").unwrap();
+        let attributes = dir.join(DATA_FILE).metadata().unwrap().file_attributes();
+        assert_eq!(attributes & FILE_ATTRIBUTE_TEMPORARY.0, 0);
+    }
+
+    #[test]
+    fn receipt_sync_failure_blocks_dispatch_even_if_file_is_visible() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("receipts");
+        let mut session = Session::default();
+        FAILED_DIRECTORY_SYNCS.with(|state| state.set(Some(0)));
+        let result = session.save_receipts(&dir, None, b"checkpoint");
+        FAILED_DIRECTORY_SYNCS.with(|state| state.set(None));
+        assert_eq!(result, Err(Unavailable));
+        assert_eq!(load(&dir).unwrap().unwrap().0, b"checkpoint");
+        assert_eq!(session.save_receipts(&dir, None, b"retry"), Err(Conflict));
     }
 
     #[test]
