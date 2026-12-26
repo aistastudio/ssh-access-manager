@@ -384,7 +384,10 @@ pub async fn verify_profile_login(alias: String) -> Result<ServerProfile> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{changes, connect::confirm_pin};
+    use crate::{
+        changes,
+        connect::{confirm_observed_pin, observe},
+    };
     use ssh_access_core::connect::{ConnectDraft, LoginMethod, Target};
     use std::process::{Command, Stdio};
     use std::{fs, io::Write};
@@ -502,8 +505,11 @@ mod tests {
         let host = "127.0.0.1";
         let port = std::env::var("FIXTURE_PORT").unwrap().parse().unwrap();
         let fp = std::env::var("FIXTURE_PIN").unwrap();
-        assert!(confirm_pin(host, port, "wrong").is_err());
-        let line = confirm_pin(host, port, &fp).unwrap();
+        let observed = observe(host, port).unwrap();
+        assert_eq!(observed.fingerprint.as_deref(), Some(fp.as_str()));
+        assert!(observed.trusted_fingerprint.is_none());
+        assert!(confirm_observed_pin(host, port, "wrong", observed.key_type.as_deref()).is_err());
+        let line = confirm_observed_pin(host, port, &fp, observed.key_type.as_deref()).unwrap();
         let registry = Registry::default();
         let draft = ConnectDraft {
             name: "local".into(),
@@ -583,7 +589,7 @@ mod tests {
         assert!(promoted.last_checked_ms.is_some());
         let pin = fs::read_to_string(crate::connect::pin_path(&p)).unwrap();
         fs::write(ssh.join("known_hosts"), &pin).unwrap();
-        let observed = crate::connect::observe(host, port).unwrap();
+        let observed = observe(host, port).unwrap();
         assert_eq!(observed.trusted_fingerprint.as_ref(), Some(&server_pin.0));
         fs::remove_file(&public).unwrap();
         let config = format!("Host imported\n  HostName {host}\n  Port {port}\n  User tester\n  IdentityFile \"{}\"\n", private.display());
@@ -591,7 +597,8 @@ mod tests {
         let source = crate::import::read_host("imported").unwrap().source;
         let managed = crate::commands::app_paths().managed_config;
         let before = fs::read(&managed).unwrap();
-        let confirmed = confirm_pin(host, port, &server_pin.0).unwrap();
+        let confirmed =
+            confirm_observed_pin(host, port, &server_pin.0, observed.key_type.as_deref()).unwrap();
         assert_eq!(confirmed, server_pin.1);
         let preview = changes::checked_draft(
             key_draft.clone(),
@@ -641,7 +648,7 @@ mod tests {
         assert_logged(Kind::Draft, Status::Failed, 2);
         assert_logged(Kind::Draft, Status::Done, 1);
         assert_logged(Kind::Login, Status::Done, 3);
-        assert_logged(Kind::Scan, Status::Done, 1);
+        assert_logged(Kind::Scan, Status::Done, 2);
         assert_logged(Kind::Pin, Status::Failed, 1);
         assert_logged(Kind::InspectKeys, Status::Done, 4);
         assert_logged(Kind::InstallKey, Status::Done, 2);

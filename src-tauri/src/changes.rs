@@ -2,7 +2,7 @@
 //! Журнал позволяет вернуть только собственные незавершённые изменения.
 use crate::{
     commands::app_paths,
-    connect::{confirm_pin, pin_path, reconfirm_pin},
+    connect::{confirm_observed_pin, pin_path, reconfirm_pin},
     import::ImportSource,
     plans::{id, stale, Registry},
 };
@@ -241,6 +241,42 @@ fn managed_spec(item: &ServerProfile) -> Result<ProfileSpec> {
     })
 }
 
+fn resolve_import_source(
+    draft: &ConnectDraft,
+    alias: &str,
+    source: Option<ImportSource>,
+) -> Result<Option<ImportSource>> {
+    if let Some(origin) = &source {
+        origin.check(&draft.target)?;
+        Ok(source)
+    } else {
+        crate::import::existing_host(&draft.name, alias, &draft.target)
+    }
+}
+
+fn check_imported_pin(
+    previous: &ServerProfile,
+    target: &connect::Target,
+    fingerprint: Option<&str>,
+) -> Result<()> {
+    if previous.config_source.is_none() {
+        return Err(CoreError::invalid(
+            "У этого Host уже есть управляемый профиль. Откройте его в разделе «Серверы».",
+        ));
+    }
+    if previous.host.eq_ignore_ascii_case(&target.host)
+        && previous.port == target.port
+        && previous.host_key_verified
+        && previous.host_key_fingerprint.as_deref() != fingerprint
+    {
+        return Err(CoreError::new(
+            ErrorCode::HostKeyChanged,
+            "Отпечаток отличается от ранее сохранённого для этого профиля.",
+        ));
+    }
+    Ok(())
+}
+
 fn build_plan(
     draft: Option<ConnectDraft>,
     alias: Option<String>,
@@ -259,11 +295,7 @@ fn build_plan(
     let mut source = source;
     let mut item = if let Some(draft) = draft {
         let plan = connect::connection_plan(&draft)?;
-        if let Some(origin) = &source {
-            origin.check(&draft.target)?;
-        } else {
-            source = crate::import::existing_host(&draft.name, &plan.alias, &draft.target)?;
-        }
+        source = resolve_import_source(&draft, &plan.alias, source)?;
         if let Some(origin) = &source {
             let mut item = ServerProfile::from_draft(&draft, id(), origin.alias.clone());
             item.config_source = Some(origin.file.clone());
@@ -272,19 +304,7 @@ fn build_plan(
                 .position(|v| v.alias.eq_ignore_ascii_case(&origin.alias))
             {
                 let previous = stored.remove(i);
-                if previous.config_source.is_none() {
-                    return Err(CoreError::invalid("У этого Host уже есть управляемый профиль. Откройте его в разделе «Серверы»."));
-                }
-                if previous.host.eq_ignore_ascii_case(&item.host)
-                    && previous.port == item.port
-                    && previous.host_key_verified
-                    && previous.host_key_fingerprint.as_ref() != pin.as_ref().map(|v| &v.0)
-                {
-                    return Err(CoreError::new(
-                        ErrorCode::HostKeyChanged,
-                        "Отпечаток отличается от ранее сохранённого для этого профиля.",
-                    ));
-                }
+                check_imported_pin(&previous, &draft.target, pin.as_ref().map(|v| v.0.as_str()))?;
                 item.id = previous.id;
                 item.created_at_ms = previous.created_at_ms;
                 updating = true;
@@ -307,13 +327,16 @@ fn build_plan(
         }
         item.identity_path = Some(path.display().to_string());
         item.method = "key".into();
-        item.last_checked_ms = Some(ssh_access_core::keygen::now_ms());
     }
-    if login.is_some() {
+    let checked_login = verified.is_some() || login.is_some();
+    if checked_login {
         item.last_checked_ms = Some(ssh_access_core::keygen::now_ms());
     }
     let remove = alias.is_some() && pin.is_none();
     if let Some((fp, _)) = &pin {
+        if !checked_login && item.host_key_fingerprint.as_ref() != Some(fp) {
+            item.last_checked_ms = None;
+        }
         item.host_key_fingerprint = Some(fp.clone());
         item.host_key_verified = true;
     }
@@ -416,6 +439,7 @@ pub async fn plan_profile_change(
     fingerprint: Option<String>,
     verify_identity: Option<String>,
     source: Option<ImportSource>,
+    host_key_type: Option<String>,
     registry: tauri::State<'_, Registry<LocalPlan>>,
 ) -> Result<Preview> {
     let registry = registry.inner().clone();
@@ -434,7 +458,8 @@ pub async fn plan_profile_change(
                     (p.host, p.port)
                 }
             };
-            Some((fp.clone(), confirm_pin(&host, port, &fp)?))
+            let line = confirm_observed_pin(&host, port, &fp, host_key_type.as_deref())?;
+            Some((fp, line))
         } else if draft.is_some() {
             return Err(CoreError::invalid("подтвердите отпечаток сервера"));
         } else {
@@ -461,6 +486,23 @@ pub(crate) fn checked_draft(
     source: Option<ImportSource>,
     registry: &Registry<LocalPlan>,
 ) -> Result<Preview> {
+    // Check the saved pin before using the user's key. build_plan checks the
+    // current profile again after login, with the lock released during SSH.
+    let source = {
+        let _lock = lock()?;
+        let plan = connect::connection_plan(&draft)?;
+        let source = resolve_import_source(&draft, &plan.alias, source)?;
+        if let Some(origin) = &source {
+            let stored = profiles::load(&app_paths().data_dir)?;
+            if let Some(previous) = stored
+                .iter()
+                .find(|v| v.alias.eq_ignore_ascii_case(&origin.alias))
+            {
+                check_imported_pin(previous, &draft.target, Some(&pin.0))?;
+            }
+        }
+        source
+    };
     let identity = crate::install::verify_draft_key(&draft, &pin.1, expected)?;
     build_plan(
         Some(draft),
@@ -757,6 +799,120 @@ mod tests {
         assert_eq!(fs::read_to_string(&p.ssh_config).unwrap(), main);
         assert!(!p.managed_config.parent().unwrap().exists());
         assert!(!p.backups_dir.exists());
+    }
+
+    #[test]
+    fn imported_pin_mismatch_blocks_draft_login_before_any_attempt() {
+        let guard = crate::test_support::ENV_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _env =
+            crate::test_support::IsolatedEnv::new(guard, dir.path(), dir.path().join("data"));
+        let paths = app_paths();
+        fs::create_dir(&paths.ssh_dir).unwrap();
+        fs::write(
+            &paths.ssh_config,
+            "Host Prod.Web\n  HostName host.example\n  User alex\n  Port 2222\n",
+        )
+        .unwrap();
+        let draft = ConnectDraft {
+            name: "Imported server".into(),
+            method: LoginMethod::ExistingKey {
+                identity_path: paths.ssh_dir.join("fixture").to_str().unwrap().into(),
+            },
+            target: Target {
+                host: "host.example".into(),
+                user: Some("alex".into()),
+                port: 2222,
+            },
+        };
+        let source = crate::import::read_host("Prod.Web").unwrap().source;
+        let mut previous = ServerProfile::from_draft(&draft, "previous".into(), "PROD.WEB".into());
+        previous.host = "HOST.EXAMPLE".into();
+        previous.config_source = Some(source.file.clone());
+        previous.host_key_verified = true;
+        previous.host_key_fingerprint = Some("SHA256:previous".into());
+        profiles::save(&paths.data_dir, std::slice::from_ref(&previous)).unwrap();
+
+        let registry = Registry::default();
+        let pin = (
+            "SHA256:changed".into(),
+            "[host.example]:2222 ssh-ed25519 YWJj\n".into(),
+        );
+        for (draft, source) in [
+            (draft.clone(), Some(source)),
+            (
+                ConnectDraft {
+                    name: "prod.web".into(),
+                    ..draft
+                },
+                None,
+            ),
+        ] {
+            let rejected = checked_draft(
+                draft.clone(),
+                pin.clone(),
+                "unused",
+                source.clone(),
+                &registry,
+            );
+            assert_eq!(rejected.err().unwrap().code, ErrorCode::HostKeyChanged);
+            let rejected = build_plan(
+                Some(draft),
+                None,
+                Some(pin.clone()),
+                &registry,
+                None,
+                None,
+                source,
+            );
+            assert_eq!(rejected.err().unwrap().code, ErrorCode::HostKeyChanged);
+        }
+        assert!(!paths.data_dir.join("connection-log").exists());
+        assert_eq!(list_profiles().unwrap(), [previous]);
+    }
+
+    #[test]
+    fn repinning_a_card_clears_previous_login_only_when_the_pin_changes() {
+        let guard = crate::test_support::ENV_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _env =
+            crate::test_support::IsolatedEnv::new(guard, dir.path(), dir.path().join("data"));
+        let paths = app_paths();
+        let draft = ConnectDraft {
+            name: "Server".into(),
+            method: LoginMethod::Password,
+            target: Target {
+                host: "host.example".into(),
+                user: Some("alex".into()),
+                port: 22,
+            },
+        };
+        let mut previous = ServerProfile::from_draft(&draft, "previous".into(), "web".into());
+        previous.config_source = Some(paths.ssh_config);
+        previous.host_key_verified = true;
+        previous.host_key_fingerprint = Some("SHA256:previous".into());
+        previous.last_checked_ms = Some(42);
+        profiles::save(&paths.data_dir, &[previous]).unwrap();
+        let registry = Registry::default();
+        for (fingerprint, expected_check) in
+            [("SHA256:previous", Some(42)), ("SHA256:changed", None)]
+        {
+            let preview = prepare(
+                None,
+                Some("web".into()),
+                Some((fingerprint.into(), "host.example ssh-ed25519 YWJj\n".into())),
+                &registry,
+            )
+            .unwrap();
+            let plan = registry.take(&preview.plan_id).unwrap();
+            assert_eq!(
+                plan.profile.host_key_fingerprint.as_deref(),
+                Some(fingerprint)
+            );
+            assert_eq!(plan.profile.last_checked_ms, expected_check);
+            let stored: Vec<ServerProfile> = serde_json::from_str(&plan.files[0].after).unwrap();
+            assert_eq!(stored, [plan.profile]);
+        }
     }
 
     #[test]

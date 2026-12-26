@@ -11,7 +11,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-2022]
+        os:
+          - ${{ startsWith(github.ref, 'refs/heads/verify/') && 'macos-15-intel' || 'macos-15' }}
+          - windows-2022
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -31,10 +33,10 @@ jobs:
         shell: bash
         timeout-minutes: 30
         run: bash scripts/test-native-vault.sh
-      - name: Test Windows host verification and profile persistence
-        if: runner.os == 'Windows'
+      - name: Test Windows host verification, profile persistence and history
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: |
-          cargo +stable test --locked -p ssh-access-manager --lib host_probe:: -- --test-threads=1
+          cargo +stable test --locked -p ssh-access-manager --lib -- host_probe:: history::tests:: changes::tests::imported_pin changes::tests::repinning --test-threads=1
       - name: Test the Rust workspace
         if: runner.os == 'macOS'
         run: cargo +stable test --workspace --locked

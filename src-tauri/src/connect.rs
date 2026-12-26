@@ -226,6 +226,12 @@ fn keyscan_type(kind: &str) -> Option<&'static str> {
 }
 
 #[cfg(not(windows))]
+fn key_blob_type(blob: &[u8]) -> Option<&str> {
+    let len = u32::from_be_bytes(blob.get(..4)?.try_into().ok()?) as usize;
+    std::str::from_utf8(blob.get(4..4_usize.checked_add(len)?)?).ok()
+}
+
+#[cfg(not(windows))]
 fn keyscan_types(
     entries: &[hostkey::KnownHostEntry],
     known: &hostkey::HostKeyLookup,
@@ -243,12 +249,8 @@ fn keyscan_types(
     {
         let kind = match entry.marker.as_deref() {
             None => &entry.key_type,
-            Some("revoked") => {
-                // Revocation matches the blob fingerprint even if its label is wrong.
-                let len = u32::from_be_bytes(entry.blob.get(..4)?.try_into().ok()?) as usize;
-                let wire = entry.blob.get(4..4_usize.checked_add(len)?)?;
-                std::str::from_utf8(wire).ok()?
-            }
+            // Revocation matches the blob fingerprint even if its label is wrong.
+            Some("revoked") => key_blob_type(&entry.blob)?,
             _ => continue,
         };
         types.insert(keyscan_type(kind)?);
@@ -333,21 +335,40 @@ fn changed() -> CoreError {
     )
 }
 pub fn confirm_pin(host: &str, port: u16, fp: &str) -> Result<String> {
-    confirm_pin_with_hint(host, port, fp, None)
+    confirm_pin_with_hint(host, port, fp, None, None)
+}
+pub(crate) fn confirm_observed_pin(
+    host: &str,
+    port: u16,
+    fp: &str,
+    observed_type: Option<&str>,
+) -> Result<String> {
+    if let Some(kind) = observed_type {
+        confirm_pin_with_hint(host, port, fp, None, Some(kind))
+    } else {
+        confirm_pin(host, port, fp)
+    }
 }
 pub(crate) fn reconfirm_pin(host: &str, port: u16, fp: &str, line: &str) -> Result<String> {
-    confirm_pin_with_hint(host, port, fp, Some(line))
+    confirm_pin_with_hint(host, port, fp, Some(line), None)
 }
-fn confirm_pin_with_hint(host: &str, port: u16, fp: &str, line: Option<&str>) -> Result<String> {
+fn confirm_pin_with_hint(
+    host: &str,
+    port: u16,
+    fp: &str,
+    line: Option<&str>,
+    observed_type: Option<&str>,
+) -> Result<String> {
     ssh_access_core::sshconfig::validate::validate_host_name(host)?;
     ssh_access_core::sshconfig::validate::validate_port(port)?;
-    Attempt::host(Kind::Pin, host, port)?.run(|| match_pin(host, port, fp, line))
+    Attempt::host(Kind::Pin, host, port)?.run(|| match_pin(host, port, fp, line, observed_type))
 }
 fn match_pin(
     host: &str,
     port: u16,
     fp: &str,
     #[cfg_attr(windows, allow(unused_variables))] line: Option<&str>,
+    #[cfg_attr(windows, allow(unused_variables))] observed_type: Option<&str>,
 ) -> Result<String> {
     if !crate::audit::fingerprint(fp) {
         return Err(changed());
@@ -373,7 +394,10 @@ fn match_pin(
             .filter(|e| e.patterns == [host_token(host, port)])
             .chain(entries.iter().filter(|e| known.lines.contains(&e.line)));
         let hint = candidates.find(|e| e.marker.is_none() && e.fingerprint_sha256() == fp);
-        let types = hint.and_then(|e| keyscan_types(&entries, &known, &e.key_type));
+        let types = hint
+            .and_then(|e| key_blob_type(&e.blob))
+            .or(observed_type)
+            .and_then(|kind| keyscan_types(&entries, &known, kind));
         scan_host_keys(host, port, types.as_deref())?
     };
     if keys.is_empty() {

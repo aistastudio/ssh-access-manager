@@ -94,7 +94,8 @@ export const planChange = (
   fingerprint: string | null,
   verifyIdentity?: string,
   source?: ImportedHost["source"],
-) => invoke<Preview>("plan_profile_change", { draft, alias, fingerprint, verifyIdentity, source });
+  hostKeyType?: string,
+) => invoke<Preview>("plan_profile_change", { draft, alias, fingerprint, verifyIdentity, source, hostKeyType });
 export const applyChange = (planId: string) =>
   invoke<ServerProfile>("apply_profile_change", { planId });
 export interface ParsedConfig {

@@ -13,7 +13,7 @@ fn main() {
 
 #[cfg(all(not(test), any(target_os = "macos", windows)))]
 mod acceptance {
-    use super::vault::{Session, VaultError};
+    use super::vault::{Session, Transcript, VaultError};
     use std::{
         env, fs,
         io::{self, Read, Write},
@@ -26,6 +26,9 @@ mod acceptance {
     const STALE_UPDATE: &[u8] = b"native-vault rejected stale update";
     const DIR_PREFIX: &str = "native-vault-";
     const DATA_FILE: &str = "access-audits.vault";
+    const TRANSCRIPT_DIR: &str = "SSH сеансы";
+    const TRANSCRIPT_ID: &str = "fixture-session";
+    const TRANSCRIPT_TEXT: &str = "native-vault synthetic SSH session transcript";
 
     pub(super) fn run() {
         for (variable, expected) in [
@@ -58,7 +61,8 @@ mod acceptance {
             match mode.to_str() {
                 Some("stale-client") => stale_client(&root, revision),
                 Some("read-updated") => {
-                    assert_snapshot(&mut Session::default(), &root, UPDATED, revision)
+                    assert_snapshot(&mut Session::default(), &root, UPDATED, revision);
+                    assert_transcript(&root.join(TRANSCRIPT_DIR));
                 }
                 _ => panic!("unknown native vault fixture mode"),
             }
@@ -129,6 +133,8 @@ mod acceptance {
         );
 
         assert_snapshot(&mut session, root, UPDATED, &updated_revision);
+        let transcript_dir = root.join(TRANSCRIPT_DIR);
+        prepare_transcript(&transcript_dir);
         assert!(child("read-updated", root, &updated_revision)
             .status()
             .expect("start recovery reader")
@@ -140,7 +146,47 @@ mod acceptance {
         assert!(!container
             .try_exists()
             .expect("check that ciphertext was removed"));
+
+        assert_transcript(&transcript_dir);
+        let mut transcripts = Session::default();
+        assert_eq!(
+            transcripts.transcript(&transcript_dir, TRANSCRIPT_ID, Transcript::Delete),
+            Ok(None)
+        );
+        assert!(!transcript_dir
+            .join(format!("{TRANSCRIPT_ID}.vault"))
+            .try_exists()
+            .expect("check that transcript ciphertext was removed"));
+        assert_eq!(
+            transcripts.transcript(&transcript_dir, TRANSCRIPT_ID, Transcript::Read),
+            Err(VaultError::Unavailable)
+        );
         println!("Native vault acceptance passed");
+    }
+
+    fn prepare_transcript(dir: &Path) {
+        const OTHER_ID: &str = "different-session";
+        let mut session = Session::default();
+        session
+            .transcript(dir, TRANSCRIPT_ID, Transcript::Save(TRANSCRIPT_TEXT, true))
+            .expect("save synthetic session transcript");
+        let ciphertext = dir.join(format!("{TRANSCRIPT_ID}.vault"));
+        assert_encrypted(&ciphertext, TRANSCRIPT_TEXT.as_bytes());
+
+        let reidentified = dir.join(format!("{OTHER_ID}.vault"));
+        fs::copy(ciphertext, &reidentified).expect("copy ciphertext to a different transcript ID");
+        assert_eq!(
+            session.transcript(dir, OTHER_ID, Transcript::Read),
+            Err(VaultError::Unavailable)
+        );
+        fs::remove_file(reidentified).expect("remove the copied transcript ciphertext");
+    }
+
+    fn assert_transcript(dir: &Path) {
+        let actual = Session::default()
+            .transcript(dir, TRANSCRIPT_ID, Transcript::Read)
+            .expect("read synthetic session transcript");
+        assert_eq!(actual.as_deref(), Some(TRANSCRIPT_TEXT));
     }
 
     fn stale_client(root: &Path, revision: &str) {

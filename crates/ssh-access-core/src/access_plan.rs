@@ -95,22 +95,28 @@ pub enum PlanState {
     ResultUnknown,
 }
 
+/// Пара показаний часов, полученная доверенным адаптером в одной точке проверки.
+#[derive(Debug, Clone, Copy)]
+pub struct PlanTime {
+    pub unix_ms: u64,
+    pub monotonic: Instant,
+}
+
 /// Содержимое плана неизменяемо. Владелец хранит единственный экземпляр и
 /// последовательно выполняет переходы через `&mut self`.
 pub struct AccessPlan {
     draft: AccessPlanDraft,
     reference: PlanReference,
-    created_at_ms: u64,
+    prepared_at: PlanTime,
+    last_checked_at: PlanTime,
     expires_at_ms: u64,
-    prepared_at: Instant,
     state: PlanState,
     nonce: Option<ConfirmationNonce>,
 }
 
 impl AccessPlan {
-    /// Готовит план на 10 минут. Метка Unix нужна для показа и хеша,
-    /// срок контролируется монотонным временем доверенного адаптера.
-    pub fn prepare(draft: AccessPlanDraft, created_at_ms: u64, now: Instant) -> Result<Self> {
+    /// Готовит план на 10 минут по Unix-времени и монотонным часам.
+    pub fn prepare(draft: AccessPlanDraft, now: PlanTime) -> Result<Self> {
         validate_label(&draft.id)?;
         validate_label(&draft.initiator)?;
         validate::validate_host_name(&draft.before.endpoint.host)?;
@@ -147,10 +153,11 @@ impl AccessPlan {
             ));
         }
 
-        let expires_at_ms = created_at_ms
+        let expires_at_ms = now
+            .unix_ms
             .checked_add(VALIDITY.as_secs() * 1_000)
             .ok_or_else(|| CoreError::invalid("недопустимый срок действия плана"))?;
-        let encoded = serde_json::to_vec(&(&draft, created_at_ms, expires_at_ms))
+        let encoded = serde_json::to_vec(&(&draft, now.unix_ms, expires_at_ms))
             .map_err(|_| CoreError::invalid("не удалось подготовить представление плана"))?;
         let mut digest = Sha256::new();
         digest.update(b"ssh-access-core/access-plan/v1\0");
@@ -162,9 +169,9 @@ impl AccessPlan {
         Ok(Self {
             draft,
             reference,
-            created_at_ms,
-            expires_at_ms,
             prepared_at: now,
+            last_checked_at: now,
+            expires_at_ms,
             state: PlanState::Prepared,
             nonce: None,
         })
@@ -179,7 +186,7 @@ impl AccessPlan {
     }
 
     pub fn created_at_ms(&self) -> u64 {
-        self.created_at_ms
+        self.prepared_at.unix_ms
     }
 
     pub fn expires_at_ms(&self) -> u64 {
@@ -197,7 +204,7 @@ impl AccessPlan {
         reviewed: &PlanReference,
         entered_host: &str,
         nonce: ConfirmationNonce,
-        now: Instant,
+        now: PlanTime,
     ) -> Result<()> {
         self.require_state(reviewed, &[PlanState::Prepared])?;
         self.require_fresh(now)?;
@@ -226,7 +233,7 @@ impl AccessPlan {
         reviewed: &PlanReference,
         nonce: ConfirmationNonce,
         current: &AccessSnapshot,
-        now: Instant,
+        now: PlanTime,
     ) -> Result<()> {
         self.require_state(reviewed, &[PlanState::Confirmed])?;
         self.require_fresh(now)?;
@@ -274,11 +281,13 @@ impl AccessPlan {
         Ok(())
     }
 
-    fn require_fresh(&mut self, now: Instant) -> Result<()> {
-        if now
-            .checked_duration_since(self.prepared_at)
-            .is_some_and(|age| age < VALIDITY)
+    fn require_fresh(&mut self, now: PlanTime) -> Result<()> {
+        if now.unix_ms >= self.last_checked_at.unix_ms
+            && now.unix_ms < self.expires_at_ms
+            && now.monotonic >= self.last_checked_at.monotonic
+            && now.monotonic.duration_since(self.prepared_at.monotonic) < VALIDITY
         {
+            self.last_checked_at = now;
             return Ok(());
         }
         self.state = PlanState::Expired;
@@ -351,8 +360,22 @@ mod tests {
         }
     }
 
-    fn confirmed(now: Instant) -> (AccessPlan, PlanReference) {
-        let mut plan = AccessPlan::prepare(draft(), 1_000, now).unwrap();
+    fn time() -> PlanTime {
+        PlanTime {
+            unix_ms: 1_000,
+            monotonic: Instant::now(),
+        }
+    }
+
+    fn after_ms(now: PlanTime, millis: u64) -> PlanTime {
+        PlanTime {
+            unix_ms: now.unix_ms + millis,
+            monotonic: now.monotonic + Duration::from_millis(millis),
+        }
+    }
+
+    fn confirmed(now: PlanTime) -> (AccessPlan, PlanReference) {
+        let mut plan = AccessPlan::prepare(draft(), now).unwrap();
         let reference = plan.reference().clone();
         plan.confirm(&reference, "host.example", NONCE, now)
             .unwrap();
@@ -361,29 +384,30 @@ mod tests {
 
     #[test]
     fn prepare_requires_verified_target_and_known_before_versions() {
-        let now = Instant::now();
+        let now = time();
         let mut changed = draft();
         changed.before.host_trust.status = TrustStatus::Withdrawn;
-        assert!(AccessPlan::prepare(changed, 1_000, now).is_err());
+        assert!(AccessPlan::prepare(changed, now).is_err());
 
         let mut changed = draft();
         changed.before.observed_host_fingerprint = fingerprint_of_blob(b"another host");
-        assert!(AccessPlan::prepare(changed, 1_000, now).is_err());
+        assert!(AccessPlan::prepare(changed, now).is_err());
 
         let mut changed = draft();
         changed.before.files.remove(FILE);
-        assert!(AccessPlan::prepare(changed.clone(), 1_000, now).is_err());
+        assert!(AccessPlan::prepare(changed.clone(), now).is_err());
         changed
             .before
             .files
             .insert(FILE.into(), FileVersion::Absent);
-        assert!(AccessPlan::prepare(changed, 1_000, now).is_ok());
+        assert!(AccessPlan::prepare(changed, now).is_ok());
     }
 
     #[test]
     fn digest_binds_target_preconditions_desired_state_and_lifetime() {
-        let now = Instant::now();
-        let make = |draft, created_at| AccessPlan::prepare(draft, created_at, now).unwrap();
+        let now = time();
+        let make =
+            |draft, unix_ms| AccessPlan::prepare(draft, PlanTime { unix_ms, ..now }).unwrap();
         let plan = make(draft(), 1_000);
         assert_eq!(plan.reference(), make(draft(), 1_000).reference());
         assert_ne!(
@@ -416,8 +440,8 @@ mod tests {
 
     #[test]
     fn confirmation_requires_reviewed_id_digest_host_and_nonce() {
-        let now = Instant::now();
-        let mut plan = AccessPlan::prepare(draft(), 1_000, now).unwrap();
+        let now = time();
+        let mut plan = AccessPlan::prepare(draft(), now).unwrap();
         let reference = plan.reference().clone();
         let current = draft().before;
         for wrong in [
@@ -448,10 +472,13 @@ mod tests {
     }
 
     #[test]
-    fn expiry_blocks_confirmation_and_start_at_the_deadline() {
-        let now = Instant::now();
-        let deadline = now + VALIDITY;
-        let mut plan = AccessPlan::prepare(draft(), 1_000, now).unwrap();
+    fn monotonic_deadline_blocks_confirmation_and_start() {
+        let now = time();
+        let deadline = PlanTime {
+            monotonic: now.monotonic + VALIDITY,
+            ..now
+        };
+        let mut plan = AccessPlan::prepare(draft(), now).unwrap();
         assert_eq!(plan.created_at_ms(), 1_000);
         assert_eq!(plan.expires_at_ms(), 601_000);
         let reference = plan.reference().clone();
@@ -473,13 +500,72 @@ mod tests {
         assert_eq!(plan.state(), PlanState::Expired);
 
         let (mut plan, reference) = confirmed(now);
-        plan.begin(
-            &reference,
-            NONCE,
-            &draft().before,
-            deadline - Duration::from_millis(1),
-        )
-        .unwrap();
+        plan.begin(&reference, NONCE, &draft().before, after_ms(now, 599_999))
+            .unwrap();
+    }
+
+    #[test]
+    fn unix_deadline_blocks_confirmation_after_sleep() {
+        let now = time();
+        let mut plan = AccessPlan::prepare(draft(), now).unwrap();
+        let reference = plan.reference().clone();
+        let resumed = PlanTime {
+            unix_ms: now.unix_ms + 601_000,
+            monotonic: now.monotonic + Duration::from_secs(1),
+        };
+        assert_eq!(
+            plan.confirm(&reference, "host.example", NONCE, resumed)
+                .unwrap_err()
+                .code,
+            ErrorCode::PlanStale
+        );
+        assert_eq!(plan.state(), PlanState::Expired);
+    }
+
+    #[test]
+    fn unix_deadline_blocks_start_after_sleep() {
+        let now = time();
+        let (mut plan, reference) = confirmed(now);
+        let resumed = PlanTime {
+            unix_ms: now.unix_ms + 601_000,
+            monotonic: now.monotonic + Duration::from_secs(1),
+        };
+        assert_eq!(
+            plan.begin(&reference, NONCE, &draft().before, resumed)
+                .unwrap_err()
+                .code,
+            ErrorCode::PlanStale
+        );
+        assert_eq!(plan.state(), PlanState::Expired);
+    }
+
+    #[test]
+    fn either_clock_rolling_back_since_confirmation_closes_the_plan() {
+        let now = time();
+        let reviewed_at = after_ms(now, 2_000);
+        let earlier = after_ms(now, 1_000);
+        for rolled_back in [
+            PlanTime {
+                unix_ms: earlier.unix_ms,
+                ..reviewed_at
+            },
+            PlanTime {
+                monotonic: earlier.monotonic,
+                ..reviewed_at
+            },
+        ] {
+            let mut plan = AccessPlan::prepare(draft(), now).unwrap();
+            let reference = plan.reference().clone();
+            plan.confirm(&reference, "host.example", NONCE, reviewed_at)
+                .unwrap();
+            assert_eq!(
+                plan.begin(&reference, NONCE, &draft().before, rolled_back)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::PlanStale
+            );
+            assert_eq!(plan.state(), PlanState::Expired);
+        }
     }
 
     #[test]
@@ -504,7 +590,7 @@ mod tests {
             |snapshot| snapshot.host_trust.status = TrustStatus::Withdrawn,
         ];
         let baseline = draft().before;
-        let now = Instant::now();
+        let now = time();
         for change in changes {
             let (mut plan, reference) = confirmed(now);
             let mut current = baseline.clone();
@@ -528,7 +614,7 @@ mod tests {
 
     #[test]
     fn changed_host_key_conflicts_before_start() {
-        let now = Instant::now();
+        let now = time();
         let (mut plan, reference) = confirmed(now);
         let mut current = draft().before;
         current.observed_host_fingerprint = fingerprint_of_blob(b"replacement");
@@ -543,7 +629,7 @@ mod tests {
 
     #[test]
     fn t12_concurrent_requests_for_the_same_plan_can_begin_only_once() {
-        let now = Instant::now();
+        let now = time();
         let (plan, reference) = confirmed(now);
         let plan = Mutex::new(plan);
         let current = draft().before;
@@ -568,10 +654,10 @@ mod tests {
     #[test]
     fn t19_cancel_during_review_or_after_confirmation_blocks_start() {
         let input = draft();
-        let now = Instant::now();
+        let now = time();
         for confirm in [false, true] {
             let current = input.before.clone();
-            let mut plan = AccessPlan::prepare(input.clone(), 1_000, now).unwrap();
+            let mut plan = AccessPlan::prepare(input.clone(), now).unwrap();
             let reference = plan.reference().clone();
             if confirm {
                 plan.confirm(&reference, "host.example", NONCE, now)
@@ -590,7 +676,7 @@ mod tests {
 
     #[test]
     fn unknown_outcome_preserves_the_reference_and_forbids_replay() {
-        let now = Instant::now();
+        let now = time();
         let (mut plan, reference) = confirmed(now);
         let current = draft().before;
         assert!(plan.mark_result_unknown().is_err());
@@ -599,7 +685,7 @@ mod tests {
         assert_eq!(plan.state(), PlanState::ResultUnknown);
         assert_eq!(plan.reference(), &reference);
         let error = plan
-            .begin(&reference, NONCE, &current, now + VALIDITY)
+            .begin(&reference, NONCE, &current, after_ms(now, 600_000))
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::ResultUnknown);
         assert!(!error.retryable);

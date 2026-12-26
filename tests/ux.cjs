@@ -680,6 +680,7 @@ const fs = require("fs");
     await p.evaluate(() => { window.planChangeError = null; });
     await click("Показать изменения");
     assert.equal((await last("plan_profile_change")).fingerprint, hostPin);
+    assert.equal((await last("plan_profile_change")).hostKeyType, "ssh-ed25519");
     await p.evaluate(() => {
       window.applyChangeError = {
         code:"HostKeyChanged",
@@ -704,6 +705,7 @@ const fs = require("fs");
     await click("Сверить и показать план");
     assert.deepEqual(await last("plan_profile_change"), {
       draft: null, alias: "web", fingerprint: hostPin, verifyIdentity: undefined, source: undefined,
+      hostKeyType: undefined,
     });
     await p.evaluate(fp => {
       mocks.host_trust.status = "Verified";
@@ -1004,6 +1006,7 @@ const fs = require("fs");
     const verified = await last("plan_profile_change");
     assert.deepEqual(verified.source, { alias: "prod", file: "/demo/.ssh/servers.conf", revision: "v1" });
     assert.equal(verified.verifyIdentity, "SHA256:other");
+    assert.equal(verified.hostKeyType, "ssh-rsa");
     await p.getByText(/Запись Host уже есть/).waitFor();
     await p.getByText("/demo/.ssh/servers.conf").waitFor();
     assert.equal(await p.locator(".wizard pre").count(), 0);

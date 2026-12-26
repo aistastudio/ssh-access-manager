@@ -113,10 +113,10 @@ export function ConnectWizard({ initialIdentity, onClose, onSaved }: Props) {
   const identity = keys.find((k) => k.path === selected);
   const manualLogin = !status.mac && identity?.encrypted === true;
   const verify = verifyKey && !!identity && !manualLogin;
-  const matches =
-    obs?.observed &&
-    !obs.changed &&
-    obs.observed_fingerprints.some((v) => v.split(" ")[1] === expected.trim());
+  const observedKey = obs?.observed_fingerprints
+    .map((entry) => entry.split(" "))
+    .find(([, fingerprint]) => fingerprint === expected.trim());
+  const matches = obs?.observed && !obs.changed && !!observedKey;
   const knownMatch = matches && obs.trusted_fingerprint === expected.trim();
   const aliases = [...new Set(config?.entries.flatMap((e) => e.patterns))].filter(
     (a) => !/[!*?]/.test(a),
@@ -216,6 +216,7 @@ export function ConnectWizard({ initialIdentity, onClose, onSaved }: Props) {
             expected.trim(),
             verify ? identity?.fingerprint : undefined,
             imported?.source,
+            observedKey?.[0],
           ),
         );
         setStep(3);
