@@ -9,6 +9,26 @@ mod group_changes;
 mod key_options;
 mod logins;
 mod policy_gap;
+mod receipt_auth;
+pub(crate) use receipt_auth::authenticate_preview_backup;
+pub(crate) mod receipt_check;
+pub(crate) use receipt_check::selection::inspect as inspect_backup_key;
+#[cfg(test)]
+mod receipt_fixture;
+pub(crate) mod receipt_history;
+#[cfg(test)]
+pub(crate) mod receipt_loopback;
+pub(crate) mod receipt_marker;
+#[cfg(test)]
+mod receipt_sample;
+#[cfg(test)]
+mod typed_fixture;
+// Receipt history and explicit SSH checks are read-only. Recovery and
+// maintenance remain internal to the acceptance harness.
+#[allow(dead_code)]
+mod receipts;
+#[allow(dead_code)]
+pub(crate) mod recovery;
 mod snapshots;
 mod ssh_journal;
 mod sudo_policy;
@@ -36,7 +56,7 @@ use std::{
     io::{Read, Write},
     net::IpAddr,
     ops::{Deref, DerefMut},
-    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex, MutexGuard,
@@ -856,18 +876,93 @@ impl Target {
         })
     }
 }
+#[derive(Clone)]
+struct PreviewWindow {
+    wall: std::ops::Range<u64>,
+    monotonic: std::ops::Range<Instant>,
+}
+
+impl PreviewWindow {
+    fn check(&self) -> Result<()> {
+        if self.wall.contains(&now_ms()) && self.monotonic.contains(&Instant::now()) {
+            Ok(())
+        } else {
+            Err(stale())
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ScanSession {
+    gate: crate::app_lock::AppLock,
+    revision: u64,
+    preview: bool,
+}
+
+impl ScanSession {
+    fn check(&self) -> Result<()> {
+        if self.preview {
+            self.gate.check_preview_revision(self.revision)
+        } else {
+            crate::app_lock::managed_plan::ensure_revision(&self.gate, self.revision)
+        }
+    }
+}
+
 // Управляем дочерним процессом независимо от потока IPC. При отмене
 // сначала запрещаем его запуск, затем немедленно останавливаем уже запущенный.
 #[derive(Default)]
-struct ScanControl {
-    stop: AtomicBool,
+pub(crate) struct ScanControl {
+    stop: Arc<AtomicBool>,
     child: Mutex<Option<Child>>,
+    preview_window: Option<PreviewWindow>,
+    session: Option<ScanSession>,
 }
 impl ScanControl {
-    fn stopped(&self) -> bool {
+    fn for_receipt(gate: &crate::app_lock::AppLock, revision: u64) -> Self {
+        Self {
+            stop: Arc::default(),
+            child: Mutex::default(),
+            preview_window: None,
+            session: Some(ScanSession {
+                gate: gate.clone(),
+                revision,
+                preview: false,
+            }),
+        }
+    }
+
+    pub(crate) fn for_preview(
+        wall: std::ops::Range<u64>,
+        monotonic: std::ops::Range<Instant>,
+    ) -> Self {
+        Self {
+            stop: Arc::default(),
+            child: Mutex::default(),
+            preview_window: Some(PreviewWindow { wall, monotonic }),
+            session: None,
+        }
+    }
+
+    pub(crate) fn for_preview_backup(
+        wall: std::ops::Range<u64>,
+        monotonic: std::ops::Range<Instant>,
+        gate: &crate::app_lock::AppLock,
+        revision: u64,
+    ) -> Self {
+        let mut control = Self::for_preview(wall, monotonic);
+        control.session = Some(ScanSession {
+            gate: gate.clone(),
+            revision,
+            preview: true,
+        });
+        control
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.stop.store(true, Ordering::Release);
         if let Some(child) = self
             .child
@@ -878,20 +973,49 @@ impl ScanControl {
             let _ = child.kill();
         }
     }
-    fn spawn(&self, cmd: &mut Command) -> Result<ChildStdout> {
+    fn check_remote_session(&self) -> Result<()> {
+        if self.stopped() {
+            return Err(cancelled());
+        }
+        let session = self.session.as_ref().ok_or_else(stale)?;
+        if let Err(error) = session.check() {
+            self.cancel();
+            return Err(error);
+        }
+        if self.stopped() {
+            return Err(cancelled());
+        }
+        if let Some(window) = &self.preview_window {
+            window.check()?;
+        }
+        Ok(())
+    }
+
+    fn spawn(&self, cmd: &mut Command, piped: bool) -> Result<(ChildStdout, Option<ChildStdin>)> {
+        // Refresh after all local I/O. Expiry can call cancel(), so do this
+        // before taking the child mutex and recheck the stop flag inside it.
+        if self.session.is_some() {
+            self.check_remote_session()?;
+        }
         let mut slot = self.child.lock().map_err(|_| storage_error())?;
         if self.stopped() {
             return Err(cancelled());
         }
+        // History, local key checks and known_hosts preparation can outlast
+        // the approval. Check both clocks at the process boundary as well.
+        if let Some(window) = &self.preview_window {
+            window.check()?;
+        }
         let mut child = cmd
-            .stdin(Stdio::null())
+            .stdin(if piped { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| unavailable())?;
         let pipe = child.stdout.take().expect("piped stdout");
+        let stdin = child.stdin.take();
         *slot = Some(child);
-        Ok(pipe)
+        Ok((pipe, stdin))
     }
     fn poll(&self) -> Result<Option<ExitStatus>> {
         self.child
@@ -915,6 +1039,38 @@ impl ScanControl {
         }
     }
 }
+#[test]
+fn expired_preview_cannot_spawn_after_local_setup() {
+    let instant = Instant::now();
+    let later = instant + Duration::from_secs(60);
+    for control in [
+        ScanControl::for_preview(0..1, instant..later),
+        ScanControl::for_preview(0..u64::MAX, instant..instant),
+        ScanControl::for_preview(u64::MAX - 1..u64::MAX, instant..later),
+    ] {
+        let mut command = Command::new("nonexistent-preview-fixture");
+        assert_eq!(
+            control.spawn(&mut command, true).unwrap_err().code,
+            ErrorCode::PlanStale
+        );
+    }
+}
+#[test]
+fn receipt_rechecks_the_protected_session_at_spawn() {
+    use crate::app_lock::managed_plan::{fixture_gate, fixture_relock, session_revision};
+    let temp = tempfile::tempdir().unwrap();
+    let gate = fixture_gate(temp.path()).unwrap();
+    let control = ScanControl::for_receipt(&gate, session_revision(&gate).unwrap());
+    fixture_relock(&gate).unwrap();
+    assert!(!control.stopped());
+    let mut command = Command::new("nonexistent-receipt-fixture");
+    assert_eq!(
+        control.spawn(&mut command, true).unwrap_err().code,
+        ErrorCode::PlanStale
+    );
+    assert!(control.stopped());
+}
+
 impl Drop for ScanControl {
     fn drop(&mut self) {
         self.finish(true);
@@ -1054,6 +1210,15 @@ impl Audits {
     // Сначала выдаём номер проверки синхронно, без чтения файлов и сети. Пока
     // клиент не получил номер, он может отменить действие, не запуская SSH.
     fn prepare(&self, p: &ServerProfile, options: ScanOptions) -> Result<String> {
+        self.prepare_with_control(p, options, Arc::default())
+    }
+
+    fn prepare_with_control(
+        &self,
+        p: &ServerProfile,
+        options: ScanOptions,
+        control: Arc<ScanControl>,
+    ) -> Result<String> {
         options.validate()?;
         ssh_access_core::sshconfig::validate::validate_host_name(&p.host)?;
         let host = host_identity(&p.host);
@@ -1072,11 +1237,21 @@ impl Audits {
                 expires: Instant::now() + TICKET_TTL,
                 active: false,
                 options,
-                control: Arc::default(),
+                control,
             },
         );
         Ok(ticket)
     }
+
+    pub(crate) fn reserve_preview_backup(
+        &self,
+        profile: &ServerProfile,
+        control: Arc<ScanControl>,
+    ) -> Result<impl Drop> {
+        let ticket = self.prepare_with_control(profile, ScanOptions::default(), control)?;
+        self.claim(profile, &ticket)
+    }
+
     fn claim(&self, p: &ServerProfile, ticket: &str) -> Result<Reservation> {
         let host = host_identity(&p.host);
         let mut store = self.state.lock().map_err(|_| storage_error())?;
@@ -1418,6 +1593,10 @@ fn current_profile(shown: &ServerProfile) -> Result<ServerProfile> {
     if &p != shown {
         return Err(stale());
     }
+    validate_profile(p)
+}
+
+fn validate_profile(p: ServerProfile) -> Result<ServerProfile> {
     if !supported(&p) {
         return Err(CoreError::invalid(
             "Для проверки доступа выберите сохранённый профиль со входом по ключу SSH.",
@@ -1509,6 +1688,85 @@ fn scan_remote(
     audits: &Audits,
     options: ScanOptions,
 ) -> Result<(Report, Option<String>)> {
+    let (output, fingerprint) = pinned_read(p, control, collector_command(options)?, None, |_| {
+        audits.check(p).map(|_| ())
+    })?;
+    Ok((parse_fresh_report(&output, &p.user)?, fingerprint))
+}
+
+pub(crate) struct PreviewRequest {
+    pub nonce: u128,
+    pub bytes: Vec<u8>,
+}
+
+/// Keep the public key out of command lines and do not forward local stdin.
+pub(crate) fn preview_read(
+    p: &ServerProfile,
+    login_fingerprint: &str,
+    request: PreviewRequest,
+    control: &ScanControl,
+) -> Result<Vec<u8>> {
+    fixed_read(
+        p,
+        login_fingerprint,
+        request,
+        control,
+        crate::preview_probe::SCRIPT,
+    )
+}
+
+fn marker_read(
+    p: &ServerProfile,
+    login_fingerprint: &str,
+    request: PreviewRequest,
+    control: &ScanControl,
+) -> Result<Vec<u8>> {
+    fixed_read(
+        p,
+        login_fingerprint,
+        request,
+        control,
+        include_str!("receipt_marker.py"),
+    )
+}
+
+fn fixed_read(
+    p: &ServerProfile,
+    login_fingerprint: &str,
+    request: PreviewRequest,
+    control: &ScanControl,
+    script: &'static str,
+) -> Result<Vec<u8>> {
+    // A preview must not repair or remove an interrupted profile journal.
+    let check_profile = || {
+        let profile =
+            crate::changes::read_profile_snapshot(&crate::commands::app_paths().data_dir, p)
+                .map_err(|_| stale())?;
+        validate_profile(profile).map(drop)
+    };
+    check_profile()?;
+    let command = format!(
+        "exec /usr/bin/python3 -I -B -c {} {:032x}",
+        sh_quote(script),
+        request.nonce
+    );
+    let (output, _) = pinned_read(p, control, command, Some(request), |actual| {
+        if actual != Some(login_fingerprint) {
+            return Err(stale());
+        }
+        check_profile()
+    })?;
+    check_profile()?;
+    Ok(output)
+}
+
+fn pinned_read(
+    p: &ServerProfile,
+    control: &ScanControl,
+    command: String,
+    input: Option<PreviewRequest>,
+    check: impl FnOnce(Option<&str>) -> Result<()>,
+) -> Result<(Vec<u8>, Option<String>)> {
     let pin = pin_snapshot(p)?;
     let (mut args, fingerprint) = connect::ssh_args_with_identity(p, None).map_err(|e| {
         if e.code == ErrorCode::HostKeyChanged {
@@ -1534,9 +1792,11 @@ fn scan_remote(
         .find(|arg| arg.starts_with("UserKnownHostsFile="))
         .ok_or_else(storage_error)?;
     *known_hosts = format!("UserKnownHostsFile=\"{path}\"");
-    args.push(collector_command(options)?);
+    args.push(command);
     #[cfg(windows)]
-    let mut cmd = Command::new(ssh_access_core::sshkeygen::windows_openssh("ssh.exe")?);
+    let mut cmd = ssh_access_core::sshkeygen::background_command(
+        &ssh_access_core::sshkeygen::windows_openssh("ssh.exe")?,
+    );
     #[cfg(not(windows))]
     let mut cmd = Command::new("/usr/bin/ssh");
     cmd.env_clear();
@@ -1556,9 +1816,11 @@ fn scan_remote(
         }
     }
     cmd.env("LC_ALL", "C");
+    if input.is_none() {
+        cmd.arg("-n");
+    }
     cmd.args([
         "-T",
-        "-n",
         "-o",
         "BatchMode=yes",
         "-o",
@@ -1575,23 +1837,45 @@ fn scan_remote(
     cmd.args(args);
     // Повторная сверка непосредственно перед запуском. Ответ из старого
     // профиля также не публикуется, если профиль изменился во время проверки.
-    audits.check(p)?;
+    check(fingerprint.as_deref())?;
     if pin != pin_snapshot(p)? {
         return Err(pin_changed());
     }
-    let output = bounded_output(&mut cmd, control, TIMEOUT)?;
-    Ok((parse_fresh_report(&output, &p.user)?, fingerprint))
+    let output = bounded_output_with_input(&mut cmd, control, TIMEOUT, input)?;
+    Ok((output, fingerprint))
 }
 
+#[cfg(all(test, unix))]
 fn bounded_output(cmd: &mut Command, control: &ScanControl, timeout: Duration) -> Result<Vec<u8>> {
-    let pipe = control.spawn(cmd)?;
+    bounded_output_with_input(cmd, control, timeout, None)
+}
+
+fn bounded_output_with_input(
+    cmd: &mut Command,
+    control: &ScanControl,
+    timeout: Duration,
+    input: Option<PreviewRequest>,
+) -> Result<Vec<u8>> {
+    let (mut pipe, stdin) = control.spawn(cmd, input.is_some())?;
     let (sender, receiver) = mpsc::sync_channel(1);
     let reader = std::thread::Builder::new().spawn(move || {
-        let mut output = Vec::new();
-        let result = pipe
-            .take((MAX_OUTPUT + 1) as u64)
-            .read_to_end(&mut output)
-            .map(|_| output);
+        let result = (|| -> std::io::Result<Vec<u8>> {
+            if let Some(request) = input {
+                // A forced command may consume stdin instead of running the probe.
+                // Wait for this invocation's greeting before writing anything.
+                let mut greeting = [0; 39];
+                pipe.read_exact(&mut greeting)?;
+                if greeting != format!("READY {:032x}\n", request.nonce).as_bytes() {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                let mut stdin = stdin.ok_or(std::io::ErrorKind::BrokenPipe)?;
+                stdin.write_all(&request.bytes)?;
+            }
+            let mut output = Vec::new();
+            pipe.take((MAX_OUTPUT + 1) as u64)
+                .read_to_end(&mut output)?;
+            Ok(output)
+        })();
         let _ = sender.send(result);
     });
     if reader.is_err() {
@@ -4472,6 +4756,32 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn preview_writes_only_after_matching_greeting() {
+        let exchange = |nonce, control: &ScanControl| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "printf 'READY %032x\\n' 42; exec cat"]);
+            bounded_output_with_input(
+                &mut cmd,
+                control,
+                Duration::from_secs(2),
+                Some(PreviewRequest {
+                    nonce,
+                    bytes: b"test".to_vec(),
+                }),
+            )
+        };
+        let control = ScanControl::default();
+        assert_eq!(exchange(42, &control).unwrap(), b"test");
+        assert!(exchange(43, &control).is_err());
+        control.cancel();
+        assert_eq!(
+            exchange(42, &control).unwrap_err().message,
+            cancelled().message
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn subprocess_limits_output_timeout_and_cancel() {
         let control = ScanControl::default();
         let mut cmd = Command::new("/bin/sh");
@@ -4603,7 +4913,7 @@ mod tests {
         let run = audits.claim(&p, &ticket).unwrap();
         let mut cmd = Command::new("/bin/sleep");
         cmd.arg("10");
-        let _pipe = run.control.spawn(&mut cmd).unwrap();
+        let _pipe = run.control.spawn(&mut cmd, false).unwrap();
         audits.shutdown();
         let start = Instant::now();
         let status = loop {
@@ -4616,7 +4926,7 @@ mod tests {
         assert!(!status.success());
         run.control.finish(false);
         assert_eq!(
-            run.control.spawn(&mut cmd).unwrap_err().message,
+            run.control.spawn(&mut cmd, false).unwrap_err().message,
             cancelled().message
         );
     }

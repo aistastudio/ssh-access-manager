@@ -1,0 +1,47 @@
+#!/bin/sh
+set -eu
+export PATH=/bin:/usr/bin LC_ALL=C
+
+/bin/busybox mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+busybox mount -t proc proc /proc
+busybox mount -t sysfs sysfs /sys
+while IFS= read -r module; do
+    busybox insmod "$module"
+done < /modules/load-order
+retries=10
+while [ ! -b /dev/vda ] && [ "$retries" -gt 0 ]; do
+    busybox sleep 1
+    retries=$((retries - 1))
+done
+if [ ! -b /dev/vda ]; then
+    printf 'The guest disk /dev/vda did not appear.\n' >&2
+    exit 1
+fi
+busybox mount -t ext4 -o rw,data=ordered /dev/vda /var/lib
+busybox ip link set lo up
+cd /opt/access-lab
+
+phase=
+for arg in $(busybox cat /proc/cmdline); do
+    case "$arg" in
+        access_power_phase=*) phase=${arg#*=} ;;
+        access_power_anchor=*) export ACCESS_POWER_ANCHOR=${arg#*=} ;;
+        access_power_id=*) export ACCESS_POWER_ID=${arg#*=} ;;
+    esac
+done
+
+case "$phase" in
+    prepare)
+        python3 -I -B -u power_case.py prepare
+        # Stay powered on after publication. The runner kills QEMU directly.
+        exec /bin/busybox sleep 2147483647
+        ;;
+    verify)
+        status=0
+        python3 -I -B -u power_case.py verify || status=$?
+        printf 'POWER_VERIFY_EXIT %s\n' "$status"
+        exec /bin/busybox poweroff -f
+        ;;
+    *) exit 1 ;;
+esac

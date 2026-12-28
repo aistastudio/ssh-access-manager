@@ -34,6 +34,13 @@ pub enum Kind {
     Draft,
     Login,
     InspectKeys,
+    AccessPreview,
+    PreviewBackup,
+    PreviewBackupAgent,
+    ReceiptCheck,
+    ReceiptMarker,
+    ReceiptLogin,
+    ReceiptAgentLogin,
     Audit,
     AuditExtended,
     AuditManual,
@@ -432,18 +439,44 @@ pub async fn connection_history(
 }
 
 #[cfg(test)]
-pub fn assert_logged(kind: Kind, status: Status, count: usize) {
+pub(crate) fn assert_preview_history(profile: &ServerProfile, count: usize) {
     let events = list(None, String::new(), false, None).unwrap();
-    assert_eq!(events.skipped, 0);
-    assert_eq!(
-        events
+    assert!(!events.more && events.skipped == 0);
+    let previews: Vec<_> = events
+        .entries
+        .iter()
+        .filter(|e| e.kind == Kind::AccessPreview)
+        .collect();
+    assert_eq!(previews.len(), count);
+    for event in previews {
+        assert_eq!(event.host, profile.host);
+        assert_eq!(event.port, profile.port);
+        assert_eq!(event.user.as_ref(), Some(&profile.user));
+        assert_eq!(event.alias.as_ref(), Some(&profile.alias));
+        assert_eq!(event.status, Status::Done);
+        assert!(event.ended.is_some() && event.error.is_none());
+    }
+}
+
+#[cfg(test)]
+pub fn assert_logged(kind: Kind, status: Status, count: usize) {
+    // The full SSH fixture can span more than one 50-entry history page.
+    let mut before = None;
+    let mut found = 0;
+    loop {
+        let events = list(before, String::new(), false, None).unwrap();
+        assert_eq!(events.skipped, 0);
+        found += events
             .entries
             .iter()
             .filter(|e| e.kind == kind && e.status == status)
-            .count(),
-        count,
-        "{kind:?} {status:?}"
-    );
+            .count();
+        if !events.more {
+            break;
+        }
+        before = Some(events.entries.last().unwrap().id.clone());
+    }
+    assert_eq!(found, count, "{kind:?} {status:?}");
 }
 
 #[cfg(test)]

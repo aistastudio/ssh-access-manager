@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { AccessContext } from "../lib/appLock";
 import { AlertTriangle, CheckCircle2, Upload } from "lucide-react";
 import { KeyCreatePanel } from "./KeyCreatePanel";
 import { Modal, endpoint } from "./Ui";
-import { t } from "../i18n";
+import { formatTimestamp, t } from "../i18n";
 import { describeError, describeIpcMessage } from "../lib/ipcErrors";
 import {
   applyInstallOwnKey,
+  cancelInstallOwnKey,
   applyChange,
   planInstallOwnKey,
   type InstallPlan,
@@ -16,21 +18,69 @@ import { inventoryKeys, keySettings, type KeyEntry } from "../lib/keys";
 
 interface InstallKeyPanelProps {
   profile: ServerProfile;
+  revision: number;
+  onTrustLost: (message: string) => void;
   onChanged: (profile: ServerProfile) => void;
   onClose: () => void;
 }
 
 /** Установка собственного открытого ключа на сервер. */
-export function InstallKeyPanel({ profile, onClose, onChanged }: InstallKeyPanelProps) {
+export function InstallKeyPanel({ profile, revision, onTrustLost, onClose, onChanged }: InstallKeyPanelProps) {
+  const { status } = useContext(AccessContext);
   const [keys, setKeys] = useState<KeyEntry[]>([]);
   const [selected, setSelected] = useState<string>("");
   const [plan, setPlan] = useState<InstallPlan | null>(null);
   const [result, setResult] = useState<InstallResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [conflict, setConflict] = useState<InstallPlan | null>(null);
+
+  const [host, setHost] = useState("");
+  const [notice, setNotice] = useState("");
+  const active = useRef<InstallPlan | null>(null);
+  const mounted = useRef(false);
+  const discard = useCallback(() => {
+    const current = active.current;
+    active.current = null;
+    if (current && !current.blocked) void cancelInstallOwnKey(current).catch(() => {});
+  }, []);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      discard();
+    };
+  }, [discard]);
+
+  function clearPlan() {
+    discard();
+    setPlan(null);
+    setResult(null);
+    setError(null);
+    setConflict(null);
+    setNotice("");
+    setHost("");
+  }
+
+  useEffect(() => {
+    if (!plan || plan.blocked) return;
+    function expire() {
+      if (active.current !== plan || !plan || plan.expires_at_ms > Date.now()) return;
+      discard();
+      setPlan(null);
+      setError(t("accessPreview.expired"));
+    }
+    const timer = window.setTimeout(expire, Math.max(0, plan.expires_at_ms - Date.now()));
+    window.addEventListener("focus", expire);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", expire);
+    };
+  }, [plan, discard]);
 
   const [creating, setCreating] = useState(false);
   const [createdPath, setCreatedPath] = useState("");
+  const [loadingKeys, setLoadingKeys] = useState(true);
   useEffect(() => {
     if (creating) return;
     let current = true;
@@ -40,51 +90,79 @@ export function InstallKeyPanel({ profile, onClose, onChanged }: InstallKeyPanel
         if (!current) return;
         // В установку идут только пары с открытой частью.
         const usable = entries.filter(
-          (entry) => entry.fingerprint && entry.is_private_file && entry.public_part,
+          (entry) => entry.fingerprint && entry.is_private_file && entry.public_part && entry.link_status === "VerifiedPair",
         );
         setKeys(usable);
-        setSelected(
-          usable.find((k) => k.path === createdPath)?.path ??
-            (usable.length === 1 ? usable[0].path : ""),
-        );
+        setSelected(createdPath ? (usable.find(k => k.path === createdPath)?.path ?? "")
+          : usable.length === 1 ? usable[0].path : "");
       })
       .catch((err) => {
         if (current) setError(describeError(err));
-      });
+      })
+      .finally(() => { if (current) setLoadingKeys(false); });
     return () => {
       current = false;
     };
   }, [createdPath, creating]);
 
-  const prepare = useCallback(async () => {
-    setBusy(true);
-    setError(null);
-    setResult(null);
-    try {
-      setPlan(null);
-      setPlan(await planInstallOwnKey(profile.alias, selected));
-    } catch (err) {
-      setError(describeError(err));
-    } finally {
-      setBusy(false);
-    }
-  }, [profile.alias, selected]);
+  function failure(err: unknown, attempted?: InstallPlan) {
+    if (!mounted.current) return;
+    const message = describeError(err);
+    const code = (err as { code?: string } | null)?.code;
+    if (code === "HostKeyChanged") onTrustLost(message);
+    else if (code === "PlanStale" && attempted && !attempted.already_present) {
+      setConflict(attempted);
+      setError(t("install.conflict"));
+    } else if (code === "ResultUnknown") setError(message + " " + t("install.unknown"));
+    else setError(message);
+  }
 
-  const install = useCallback(async () => {
-    if (!plan) {
+  async function prepare() {
+    const key = keys.find(k => k.path === selected);
+    if (busy || loadingKeys || !key?.fingerprint) return;
+    clearPlan();
+    setBusy(true);
+    try {
+      const prepared = await planInstallOwnKey(profile, selected, key.fingerprint, revision);
+      if (!mounted.current || prepared.fingerprint !== key.fingerprint) {
+        if (!prepared.blocked) void cancelInstallOwnKey(prepared).catch(() => {});
+        if (mounted.current) setError(t("accessPreview.backupKeyMismatch"));
+        return;
+      }
+      active.current = prepared;
+      setPlan(prepared);
+    } catch (err) {
+      failure(err);
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  }
+
+  async function install() {
+    if (!plan || busy || active.current !== plan || plan.blocked) return;
+    if (!plan.already_present && host !== profile.host) return;
+    if (plan.expires_at_ms <= Date.now()) {
+      clearPlan();
+      setError(t("accessPreview.expired"));
       return;
     }
     setBusy(true);
-    setError(null);
+    setPlan(null);
+    setHost("");
     try {
-      setPlan(null);
-      setResult(await applyInstallOwnKey(plan.plan_id));
+      const applied = await applyInstallOwnKey(plan, plan.already_present ? profile.host : host, revision);
+      if (mounted.current && active.current === plan) {
+        if (applied) setResult(applied);
+        else setNotice(t("install.cancelled"));
+      }
     } catch (err) {
-      setError(describeError(err));
+      discard();
+      failure(err, plan);
     } finally {
-      setBusy(false);
+      active.current = null;
+      if (mounted.current) setBusy(false);
     }
-  }, [plan]);
+  }
 
   return (
     <div className="rounded-card border border-border bg-surface p-4">
@@ -106,13 +184,17 @@ export function InstallKeyPanel({ profile, onClose, onChanged }: InstallKeyPanel
       </div>
 
       <p className="my-2 text-sm">{t("install.help")}</p>
+      {!status.mac && <p className="my-2 text-sm">{t("install.windows")}</p>}
       <button
         disabled={busy}
         className="underline text-sm"
         onClick={() => {
           setCreating(true);
-          setPlan(null);
-          setResult(null);
+          setLoadingKeys(true);
+          setKeys([]);
+          setSelected("");
+          setCreatedPath("");
+          clearPlan();
         }}
       >
         {t("install.new")}
@@ -131,17 +213,16 @@ export function InstallKeyPanel({ profile, onClose, onChanged }: InstallKeyPanel
       <label className="mt-3 block text-sm">
         <span className="text-muted-foreground">{t("install.key")}</span>
         <select
-          disabled={busy || creating}
+          disabled={busy || creating || loadingKeys}
           value={selected}
           onChange={(event) => {
             setSelected(event.target.value);
-            setPlan(null);
-            setResult(null);
+            clearPlan();
           }}
           className="transition-motion mt-1 h-10 w-full rounded-control border border-border bg-background px-3"
         >
           {!selected && (
-            <option value="">{keys.length ? t("connect.pickKey") : t("connect.noKeys")}</option>
+            <option value="">{t(loadingKeys ? "state.loading" : keys.length ? "connect.pickKey" : "connect.noKeys")}</option>
           )}
           {keys.map((entry) => (
             <option key={entry.path} value={entry.path}>
@@ -159,26 +240,64 @@ export function InstallKeyPanel({ profile, onClose, onChanged }: InstallKeyPanel
           {error}
         </p>
       )}
+      {conflict && (
+        <dl className="mt-2 grid gap-1 text-sm">
+          <div><dt className="font-medium">{t("accessPreview.before")}</dt><dd>{t("install.wasAbsent")}</dd></div>
+          <div><dt className="font-medium">{t("accessPreview.current")}</dt><dd>{t("install.nowUnknown")}</dd></div>
+          <div><dt className="font-medium">{t("accessPreview.proposed")}</dt>
+            <dd>{t("install.proposed")} <code className="break-all">{conflict.fingerprint}</code></dd>
+          </div>
+        </dl>
+      )}
 
       {plan && (
-        <div className="mt-3 space-y-2">
-          <h4 className="text-sm font-medium">{t("install.diff")}</h4>
-          <p className="font-mono break-all">{plan.fingerprint}</p>
-          <pre className="overflow-x-auto whitespace-pre-wrap rounded-control bg-surface-muted p-2 font-mono text-xs">
-            {plan.diff}
-          </pre>
-          <p className="text-xs text-muted-foreground">{t("install.command")}</p>
-          <pre className="overflow-x-auto whitespace-pre-wrap rounded-control bg-surface-muted p-2 font-mono text-xs">
-            {plan.command_preview}
-          </pre>
-          {plan.already_present && (
-            <p className="flex items-start gap-2 text-sm text-warning">
-              <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
-              {t("install.alreadyPresent")}
-            </p>
+        <div className="mt-3 space-y-2 text-sm">
+          <p role="status" className="font-medium">
+            {t(plan.blocked ? "install.blocked" : plan.already_present ? "install.alreadyPresent" : "install.create")}
+          </p>
+          <code className="block break-all">{plan.fingerprint}</code>
+          {plan.blocked ? (
+            <>
+              <p>{t("install.manual")}</p>
+              <pre className="whitespace-pre-wrap break-all rounded-control bg-surface-muted p-2 text-xs">{plan.public_key}</pre>
+              <button type="button" className="btn" onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(plan.public_key);
+                  if (active.current === plan) setNotice(t("keys.copied"));
+                } catch {
+                  if (active.current === plan) setError(t("install.copyFailed"));
+                }
+              }}>{t("install.copy")}</button>
+            </>
+          ) : !plan.already_present && (
+            <>
+              {plan.create_directory && <p>{t("install.directory")}</p>}
+              <p>{t("install.keepSession")}</p>
+              <label className="field">
+                <span>{t("accessPreview.enterHost")} <code>{profile.host}</code></span>
+                <input value={host} onChange={event => setHost(event.target.value)} autoComplete="off"
+                  spellCheck={false} autoCapitalize="none" />
+              </label>
+            </>
           )}
+          <details>
+            <summary>{t("install.command")}</summary>
+            {plan.diff && <pre className="my-2 whitespace-pre-wrap break-all rounded-control bg-surface-muted p-2 text-xs">{plan.diff}</pre>}
+            <p className="mt-2 break-all">{t("install.hostKey")} <code>{plan.host_fingerprint}</code></p>
+            {!plan.blocked && (
+              <>
+                <p>{t("install.expires")} {formatTimestamp(plan.expires_at_ms)}</p>
+                <p className="break-all">{t("install.digest")} <code>{plan.digest}</code></p>
+                {!plan.already_present && <p>{t("install.undo")}</p>}
+              </>
+            )}
+            <p>{t("install.execution")}</p>
+            {!plan.blocked && <p>{t("install.loginCommand")}</p>}
+            {plan.script && <pre className="my-2 max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-control bg-surface-muted p-2 text-xs">{plan.script}</pre>}
+          </details>
         </div>
       )}
+      {notice && <p role="status" className="mt-2 text-sm">{notice}</p>}
 
       {result && (
         <p
@@ -205,11 +324,13 @@ export function InstallKeyPanel({ profile, onClose, onChanged }: InstallKeyPanel
               if (!result.profile_plan) return;
               setBusy(true);
               try {
-                onChanged(await applyChange(result.profile_plan.plan_id));
+                const updated = await applyChange(result.profile_plan.plan_id);
+                if (!mounted.current) return;
+                onChanged(updated);
                 onClose();
               } catch (e) {
                 setResult({ ...result, profile_plan: null });
-                setError(describeError(e));
+                failure(e);
               } finally {
                 setBusy(false);
               }
@@ -220,21 +341,21 @@ export function InstallKeyPanel({ profile, onClose, onChanged }: InstallKeyPanel
         </div>
       )}
       <div className="mt-3 flex flex-wrap gap-2">
-        {!plan && !result?.profile_plan && (
+        {(!plan || plan.blocked) && !result?.profile_plan && (
           <button
             type="button"
             onClick={() => void prepare()}
-            disabled={busy || creating || !selected}
+            disabled={busy || creating || loadingKeys || !selected}
             className="btn primary"
           >
-            {t("install.prepare")}
+            {t(plan?.blocked ? "install.checkAgain" : "install.prepare")}
           </button>
         )}
-        {plan && (
+        {plan && !plan.blocked && (
           <button
             type="button"
             onClick={() => void install()}
-            disabled={busy || !plan}
+            disabled={busy || (!plan.already_present && host !== profile.host)}
             className="transition-motion flex h-10 items-center gap-2 rounded-control bg-accent px-4 text-sm font-medium text-accent-foreground disabled:opacity-50"
           >
             <Upload size={16} aria-hidden="true" />

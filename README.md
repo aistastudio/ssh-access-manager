@@ -15,12 +15,18 @@
   <img src="docs/images/servers-en-light.png" alt="Five example SSH profiles and the Atlas server card showing the verified host key, device key and last confirmed sign-in" width="100%">
 </picture>
 
-SSH Access Manager is a desktop app for people who manage their own servers. It reads your OpenSSH configuration, matches local key pairs and checks access using the system SSH client. Profiles, history and reports stay on your computer. There is no account to create or management service to install.
+SSH Access Manager is a desktop app for people who manage their own servers. It reads your OpenSSH configuration, matches local key pairs and checks profile access using the system SSH client. The independent single-key check in a receipt uses the built-in SSH client (russh). Profiles, history and reports stay on your computer. There is no account to create or management service to install.
 
 | What you want to do | Where to start |
 | --- | --- |
 | Find the right key for a host | **My keys** pairs a private file with its adjacent `.pub` file and flags mismatches. **Servers** imports aliases and `IdentityFile` entries. |
 | Connect from your desktop | Open a built-in SSH tab or use an external terminal such as iTerm2 or Windows Terminal. Customize fonts, colors and scrollback. |
+| Install your first key | Choose **Install your key** on a trusted Linux server. Review the fingerprint and confirm the host in the app. A native prompt authorizes creation of a missing `~/.ssh/authorized_keys`. Existing files are preserved. You can check an existing key or copy the public key for manual installation. [Requirements and limitations](docs/access-change-plans.md#first-install) |
+| Preview a key addition | On a trusted key-based profile, choose **Preview adding your key**. Review the proposed change to `authorized_keys`. The system dialog shows whether you verified a backup sign-in for this plan. You can cancel or run one read-only SSH recheck. Requires Linux and Python 3. The preview does not install a key. |
+| Check a backup sign-in | In the preview, select another trusted profile for the same host and port. Check the account, key fingerprint and sign-in method. For a protected key already unlocked in the system OpenSSH agent, choose **Check sign-in via SSH agent**. Keep your working session open until you have verified a recovery path. |
+| Check a saved receipt | Enable app lock under **Settings → Security** and open **Access change receipts** on a server card. **Check current state over SSH** compares the contents of `~/.ssh/authorized_keys` and looks for the candidate fingerprint. Previews and routine connection checks do not create receipts. |
+| Recover after a disconnect | Open a receipt to see the saved outcome, [server marker](docs/access-change-plans.md#st-31o-сверка-серверного-маркера-операции), file comparison and sign-in result together. The [recovery summary](docs/access-change-plans.md#st-31p-сводка-восстановления) shows what still needs checking. Each SSH check starts only on request. The marker requires a server-side publisher, which the app does not install. |
+| Verify one specific key | In an existing receipt, expand **Verify sign-in with one key**. Select the original or candidate key and confirm its fingerprint. **Verify sign-in over SSH** makes one signed authentication attempt without opening a shell. For a passphrase-protected key already unlocked in the system OpenSSH agent, choose **Verify sign-in via SSH agent**. The app does not load keys or request a passphrase during this check. |
 | Find where a key is authorized | Search saved reports in **Access** by SHA256 fingerprint. Compare snapshots and export a report as Markdown or JSON. |
 | Review a past session | **Connection log** shows attempts and outcomes. Opt in to recording a built-in tab to revisit its visible text after it closes. |
 
@@ -51,6 +57,8 @@ The app starts in Russian. Open the **⚙ Настройки** menu and choose *
 2. Check the user, address, port and proposed key. For `work.pem`, the matching public file is `work.pem.pub`.
 3. Select **Check host key**. For a new host, compare the SHA256 fingerprint with a value from your provider or administrator. Stop if the fingerprint has changed unexpectedly.
 4. Choose **Check sign-in and show plan**. Review the proposed changes before saving. From the server card, choose **Open in app** or **Open in terminal**.
+
+On Windows, the app checks host keys without opening a terminal. You can paste a single line of `ssh-keygen -lf` output from your administrator. If your key needs a passphrase or you use a password, review and save the profile after checking the host key, then sign in through an external terminal.
 
 ## Read an audit
 

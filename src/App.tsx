@@ -543,6 +543,7 @@ export default function App() {
                   </div>
                   <ServerCard
                     profile={current}
+                    receiptNavigationKey={`${page}:${detail}`}
                     refreshing={loading}
                     canEmbed={sessions.restored && !sessions.full && (catalog?.platform === "macos" || !!current.identity_path)}
                     onEmbed={() => {

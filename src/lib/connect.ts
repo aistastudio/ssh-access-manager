@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { t } from "../i18n";
+import { getLanguage, t } from "../i18n";
 import { isDesktop } from "./keys";
 
 export interface Target {
@@ -56,7 +56,13 @@ export interface HostKeyObservation {
   trusted_fingerprint?: string | null;
   changed: boolean;
   observed_fingerprints: string[];
+  scan_complete: boolean;
   note: string;
+}
+
+export function isHostKeyChanged(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error &&
+    error.code === "HostKeyChanged";
 }
 
 function ensureDesktop(): void {
@@ -88,7 +94,8 @@ export const planChange = (
   fingerprint: string | null,
   verifyIdentity?: string,
   source?: ImportedHost["source"],
-) => invoke<Preview>("plan_profile_change", { draft, alias, fingerprint, verifyIdentity, source });
+  hostKeyType?: string,
+) => invoke<Preview>("plan_profile_change", { draft, alias, fingerprint, verifyIdentity, source, hostKeyType });
 export const applyChange = (planId: string) =>
   invoke<ServerProfile>("apply_profile_change", { planId });
 export interface ParsedConfig {
@@ -98,6 +105,7 @@ export interface ParsedConfig {
 export const importConfig = () => invoke<{ config: ParsedConfig }>("import_ssh_config");
 export interface LoginKey {
   path: string;
+  encrypted?: boolean | null;
   fingerprint: string;
   public_part: string | null;
 }
@@ -198,6 +206,13 @@ export async function firstContactSteps(profile: ServerProfile): Promise<Contact
 
 export interface InstallPlan {
   plan_id: string;
+  digest: string;
+  expires_at_ms: number;
+  host_fingerprint: string;
+  public_key: string;
+  script: string;
+  blocked: boolean;
+  create_directory: boolean;
   diff: string;
   already_present: boolean;
   fingerprint: string;
@@ -210,7 +225,11 @@ export interface InstallResult {
   message: string;
   profile_plan: Preview | null;
 }
-export const planInstallOwnKey = (alias: string, privatePath: string) =>
-  invoke<InstallPlan>("plan_install_own_key", { alias, privatePath });
-export const applyInstallOwnKey = (planId: string) =>
-  invoke<InstallResult>("apply_install_own_key", { planId });
+export const planInstallOwnKey = (shown: ServerProfile, privatePath: string, keyFingerprint: string, revision: number) =>
+  invoke<InstallPlan>("plan_install_own_key", { shown, privatePath, keyFingerprint, revision, language: getLanguage() });
+export const applyInstallOwnKey = (plan: InstallPlan, host: string, revision: number) =>
+  invoke<InstallResult | null>("apply_install_own_key", {
+    planId: plan.plan_id, digest: plan.digest, host, revision, language: getLanguage(),
+  });
+export const cancelInstallOwnKey = (plan: InstallPlan) =>
+  invoke<void>("cancel_install_own_key", { planId: plan.plan_id, digest: plan.digest });

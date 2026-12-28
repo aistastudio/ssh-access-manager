@@ -7,8 +7,14 @@ use serde::{Deserialize, Serialize};
 pub enum ErrorCode {
     /// Ключ хоста изменился неожиданно.
     HostKeyChanged,
+    /// Прямая проверка требует незашифрованный файл ключа.
+    KeyLocked,
     /// Агент недоступен или недоступен из GUI.
     AgentUnavailable,
+    /// Агент не предоставил выбранный открытый ключ.
+    AgentKeyMissing,
+    /// Агент не подписал запрос или подпись не прошла проверку.
+    AgentSignFailed,
     /// Аутентификация отклонена.
     AuthRejected,
     /// Требуется повышение прав.
@@ -40,7 +46,10 @@ impl ErrorCode {
     pub fn as_str(self) -> &'static str {
         match self {
             ErrorCode::HostKeyChanged => "HOST_KEY_CHANGED",
+            ErrorCode::KeyLocked => "KEY_LOCKED",
             ErrorCode::AgentUnavailable => "AGENT_UNAVAILABLE",
+            ErrorCode::AgentKeyMissing => "AGENT_KEY_MISSING",
+            ErrorCode::AgentSignFailed => "AGENT_SIGN_FAILED",
             ErrorCode::AuthRejected => "AUTH_REJECTED",
             ErrorCode::SudoRequired => "SUDO_REQUIRED",
             ErrorCode::Unsupported => "UNSUPPORTED",
@@ -67,11 +76,19 @@ pub struct CoreError {
 
 impl CoreError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), retryable: false }
+        Self {
+            code,
+            message: message.into(),
+            retryable: false,
+        }
     }
 
     pub fn retryable(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), retryable: true }
+        Self {
+            code,
+            message: message.into(),
+            retryable: true,
+        }
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {
@@ -93,7 +110,10 @@ mod tests {
     #[test]
     fn коды_ошибок_совпадают_со_словарём_тз() {
         assert_eq!(ErrorCode::HostKeyChanged.as_str(), "HOST_KEY_CHANGED");
+        assert_eq!(ErrorCode::KeyLocked.as_str(), "KEY_LOCKED");
         assert_eq!(ErrorCode::AgentUnavailable.as_str(), "AGENT_UNAVAILABLE");
+        assert_eq!(ErrorCode::AgentKeyMissing.as_str(), "AGENT_KEY_MISSING");
+        assert_eq!(ErrorCode::AgentSignFailed.as_str(), "AGENT_SIGN_FAILED");
         assert_eq!(ErrorCode::AuthRejected.as_str(), "AUTH_REJECTED");
         assert_eq!(ErrorCode::SudoRequired.as_str(), "SUDO_REQUIRED");
         assert_eq!(ErrorCode::Unsupported.as_str(), "UNSUPPORTED");

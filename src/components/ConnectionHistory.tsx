@@ -23,6 +23,13 @@ type Entry = Target & {
     | "audit_extended"
     | "inspect_keys"
     | "install_key"
+    | "access_preview"
+    | "preview_backup"
+    | "preview_backup_agent"
+    | "receipt_check"
+    | "receipt_marker"
+    | "receipt_login"
+    | "receipt_agent_login"
     | "embedded"
     | "external";
   status: "running" | "done" | "failed" | "unknown" | "stopped" | "handed_off" | "exited";
@@ -31,9 +38,32 @@ type Entry = Target & {
 };
 type Page = { entries: Entry[]; more: boolean; skipped: number };
 function outcome({ kind, status, error }: Entry) {
-  if (status === "done" && (kind === "login" || kind === "draft")) return t("history.confirmed");
+  if (kind === "receipt_marker") {
+    if (status === "done") return t("history.markerQueryDone");
+    if (status === "failed" && error === "PartialCoverage") return t("history.markerQueryIncomplete");
+  }
+  if (status === "done" && (kind === "receipt_agent_login" || kind === "preview_backup_agent")) {
+    return t("history.agentConfirmed");
+  }
+  if (status === "failed" && error === "PartialCoverage" && (kind === "preview_backup" || kind === "preview_backup_agent")) {
+    return t("history.additionalAuthRequired");
+  }
+  if (status === "done" && ["login", "draft", "receipt_login", "preview_backup"].includes(kind)) {
+    return t("history.confirmed");
+  }
   if (status === "failed") {
     switch (error) {
+      case "KeyLocked":
+        return t("history.KeyLocked");
+      case "AgentUnavailable":
+      case "AGENT_UNAVAILABLE":
+        return t(kind === "receipt_login" || kind === "preview_backup" ? "history.KeyLocked" : "history.AgentUnavailable");
+      case "AgentKeyMissing":
+      case "AGENT_KEY_MISSING":
+        return t("history.AgentKeyMissing");
+      case "AgentSignFailed":
+      case "AGENT_SIGN_FAILED":
+        return t("history.AgentSignFailed");
       case "HostKeyChanged":
       case "AuthRejected":
       case "InvalidInput":

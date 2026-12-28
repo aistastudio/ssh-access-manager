@@ -17,7 +17,8 @@ void ssh_watch_deactivation(void (*blur)(void)) {
 // Called on the broker thread. Neither the secure field nor the answer goes
 // through the WebView, the terminal emulator, AppleScript, argv or environment.
 int ssh_login_prompt(uintptr_t parent, const char *endpoint, int kind, int notice,
-                     int english, char *out, size_t capacity,
+                     int english, int allowRemember, char *out, size_t capacity,
+                     int (*presentable)(const void *),
                      int (*alive)(const void *), const void *session) {
     @autoreleasepool {
         if ([NSThread isMainThread]) return 0;
@@ -30,7 +31,8 @@ int ssh_login_prompt(uintptr_t parent, const char *endpoint, int kind, int notic
             for (NSWindow *candidate in NSApp.windows) {
                 if ((uintptr_t)(__bridge void *)candidate == parent) owner = candidate;
             }
-            if (!owner || owner.attachedSheet || !destination) {
+            if (!owner || owner.attachedSheet || !destination ||
+                (presentable && (!NSApp.active || !presentable(session)))) {
                 dispatch_semaphore_signal(done);
                 return;
             }
@@ -51,7 +53,7 @@ int ssh_login_prompt(uintptr_t parent, const char *endpoint, int kind, int notic
                 field.accessibilityLabel = title;
                 alert.accessoryView = field;
                 alert.window.initialFirstResponder = field;
-                if (kind != 0) {
+                if (allowRemember && kind != 0) {
                     alert.showsSuppressionButton = YES;
                     alert.suppressionButton.title = english ? @"Remember for this profile" : @"Запомнить для этого профиля";
                     alert.suppressionButton.state = NSControlStateValueOff;
@@ -63,9 +65,11 @@ int ssh_login_prompt(uintptr_t parent, const char *endpoint, int kind, int notic
             }
             atomic_store(&presenting, true);
             [alert beginSheetModalForWindow:owner completionHandler:^(NSModalResponse result) {
-                if (field && result == NSAlertFirstButtonReturn && field.stringValue.length &&
+                if (field && result == NSAlertFirstButtonReturn &&
+                    (!presentable || (NSApp.active && presentable(session))) && field.stringValue.length &&
                     [field.stringValue getCString:out maxLength:capacity encoding:NSUTF8StringEncoding]) {
-                    answer = kind != 0 && alert.suppressionButton.state == NSControlStateValueOn ? 2 : 1;
+                    answer = allowRemember && kind != 0 &&
+                        alert.suppressionButton.state == NSControlStateValueOn ? 2 : 1;
                 }
                 field.stringValue = @"";
                 atomic_store(&presenting, false);

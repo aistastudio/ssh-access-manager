@@ -1,0 +1,122 @@
+.modal:has(.access-preview) {
+  width: min(580px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+}
+.modal > .access-preview {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: clamp(14px, 4vw, 22px);
+  font-size: 13px;
+}
+.access-preview-heading {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px;
+}
+.access-preview-heading code,
+.access-preview-scope {
+  color: var(--muted-foreground);
+}
+.access-preview-intro {
+  display: grid;
+  gap: 4px;
+}
+.access-preview-file,
+.access-preview-result,
+.access-preview-backup,
+.access-preview-confirm {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.access-preview-file,
+.access-preview-result,
+.access-preview-backup {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--background);
+}
+.access-preview-result {
+  gap: 8px;
+}
+.access-preview-result:has([role="alert"]) {
+  border-color: var(--warning);
+}
+.access-preview-outcome {
+  display: grid;
+  gap: 5px;
+}
+.access-preview-outcome[role="alert"] h3 {
+  color: var(--warning);
+}
+.access-preview-outcome[role="status"] h3 {
+  color: var(--ok);
+}
+.access-preview-backup-evidence {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+.access-preview :is(.access-preview-outcome, .access-preview-details) ul {
+  list-style: disc;
+  padding-inline-start: 18px;
+}
+.access-preview-versions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.access-preview-versions > div {
+  flex: 1 1 108px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.access-preview-versions code {
+  font-size: 11px;
+}
+.access-preview-details {
+  border-block: 1px solid var(--border);
+  min-width: 0;
+}
+.access-preview-details > summary {
+  padding-block: 8px;
+  cursor: pointer;
+}
+.access-preview-details[open] > :not(summary) {
+  margin-bottom: 8px;
+}
+.access-preview-technical {
+  grid-template-columns: minmax(72px, 30%) minmax(0, 1fr);
+  gap: 5px 8px;
+}
+.access-preview-backup-details[open] > summary {
+  margin-bottom: 4px;
+}
+.access-preview-backup-details > summary {
+  justify-content: flex-start;
+  gap: 5px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+.access-preview-backup-target {
+  grid-template-columns: minmax(88px, min(30%, 130px)) minmax(0, 1fr);
+  gap: 4px 8px;
+}
+.access-preview-backup-target code {
+  overflow-wrap: anywhere;
+}
+.access-preview .actions .btn {
+  height: auto;
+  min-height: 34px;
+  padding-block: 4px;
+  white-space: normal;
+}
+@media (max-width: 380px) {
+  .access-preview-versions > div {
+    flex-basis: 100%;
+  }
+}

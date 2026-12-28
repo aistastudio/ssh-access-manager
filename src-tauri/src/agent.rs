@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Command;
 use std::sync::Mutex;
 
@@ -54,15 +55,10 @@ fn agent_state_now() -> AgentState {
     let socket = std::env::var("SSH_AUTH_SOCK").ok();
     let mut state = match socket.as_ref() {
         Some(socket) => {
-            let output = Command::new(
-                sshkeygen::locate_ssh_add().unwrap_or_else(|_| PathBuf::from("ssh-add")),
-            )
-            .arg("-l")
-            .env("SSH_AUTH_SOCK", socket)
-            .env_clear()
-            .env("SSH_AUTH_SOCK", socket)
-            .stdin(std::process::Stdio::null())
-            .output();
+            let Ok(binary) = sshkeygen::locate_ssh_add() else {
+                return agent::AgentState::unavailable(Some(socket.clone()));
+            };
+            let output = agent_command(&binary, socket).arg("-l").output();
             match output {
                 Ok(out) => {
                     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -82,6 +78,18 @@ fn agent_state_now() -> AgentState {
     state
 }
 
+fn agent_command(binary: &Path, socket: &str) -> std::process::Command {
+    let mut cmd = sshkeygen::background_command(binary);
+    cmd.env_clear().env("SSH_AUTH_SOCK", socket);
+    #[cfg(windows)]
+    for key in ["SystemRoot", "USERPROFILE", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd
+}
+
 /// Загружает ключ в агент со сроком.
 ///
 /// Ключ без парольной фразы загружается сразу. Для защищённого ключа нужен
@@ -98,11 +106,8 @@ pub async fn agent_add_key(identity_path: String, ttl_seconds: Option<u64>) -> R
     let binary = sshkeygen::locate_ssh_add()?;
     let (fingerprint, ttl) = pending_identity(&identity, ttl_seconds)?;
     let args = agent::add_args(&identity.display().to_string(), Some(ttl));
-    let output = Command::new(&binary)
+    let output = agent_command(&binary, &socket)
         .args(&args)
-        .env_clear()
-        .env("SSH_AUTH_SOCK", &socket)
-        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|err| CoreError::io(format!("не удалось запустить ssh-add: {err}")))?;
 
@@ -250,10 +255,8 @@ fn agent_record_lifetime(fingerprint: String, expires: Option<u64>) -> Result<()
 pub async fn agent_remove_key(fingerprint: String) -> Result<AgentState> {
     let socket = require_socket()?;
     let binary = sshkeygen::locate_ssh_add()?;
-    let list = Command::new(&binary)
+    let list = agent_command(&binary, &socket)
         .arg("-L")
-        .env_clear()
-        .env("SSH_AUTH_SOCK", &socket)
         .output()
         .map_err(|e| CoreError::io(e.to_string()))?;
     let public = String::from_utf8_lossy(&list.stdout)
@@ -264,11 +267,9 @@ pub async fn agent_remove_key(fingerprint: String) -> Result<AgentState> {
     let dir = tempfile::tempdir().map_err(|e| CoreError::io(e.to_string()))?;
     let path = dir.path().join("remove.pub");
     guard::write_private_file(&path, &public.to_authorized_line())?;
-    let result = Command::new(&binary)
+    let result = agent_command(&binary, &socket)
         .arg("-d")
         .arg(path)
-        .env_clear()
-        .env("SSH_AUTH_SOCK", socket)
         .output()
         .map_err(|e| CoreError::io(e.to_string()))?;
     let after = agent_state_now();

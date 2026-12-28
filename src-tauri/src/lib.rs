@@ -3,6 +3,7 @@
 //! В распространяемой версии загружается только упакованный интерфейс.
 //! Универсальные shell, filesystem и http-плагины не подключены.
 
+mod access_preview;
 mod agent;
 mod app_lock;
 #[cfg(target_os = "macos")]
@@ -14,10 +15,14 @@ mod commands;
 mod connect;
 mod fonts;
 mod history;
+#[cfg(any(windows, test))]
+mod host_probe;
 mod import;
 mod install;
 mod keygen;
 mod plans;
+mod preview_dialog;
+mod preview_probe;
 mod sessions;
 mod terminal;
 mod terminals;
@@ -29,6 +34,12 @@ pub fn run() {
     askpass::client_if_requested();
     use tauri::Manager;
     let dispatch: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+        access_preview::prepare_access_preview,
+        access_preview::recheck_access_preview,
+        access_preview::cancel_access_preview,
+        access_preview::backup::list_preview_backups,
+        access_preview::backup::verify_preview_backup,
+        access_preview::backup::cancel_preview_backup,
         app_lock::app_lock_status,
         app_lock::app_activity,
         app_lock::app_unlock,
@@ -50,6 +61,12 @@ pub fn run() {
         audit::prepare_access_audit,
         audit::audit_access,
         audit::last_access_audit,
+        audit::receipt_history::list_access_receipts,
+        audit::receipt_check::check_access_receipt,
+        audit::receipt_check::check_receipt_marker,
+        audit::receipt_check::selection::list_receipt_login_keys,
+        audit::receipt_check::verify_receipt_login,
+        audit::receipt_check::cancel_access_receipt_check,
         audit::archive::open_access_report,
         audit::archive::preview_access_report,
         audit::archive::export_access_report,
@@ -102,11 +119,20 @@ pub fn run() {
         connect::host_trust,
         connect::first_contact_steps,
         install::verify_profile_login,
-        install::plan_install_own_key,
-        install::apply_install_own_key,
+        install::plan::plan_install_own_key,
+        install::plan::apply_install_own_key,
+        install::plan::cancel_install_own_key,
     ];
+    let previews = access_preview::Previews::default();
+    let receipt_checks = audit::receipt_check::ReceiptChecks::default();
     tauri::Builder::default()
-        .manage(app_lock::AppLock::new(commands::app_paths().data_dir))
+        .manage(app_lock::AppLock::with_checks(
+            commands::app_paths().data_dir,
+            previews.clone(),
+            receipt_checks.clone(),
+        ))
+        .manage(receipt_checks)
+        .manage(previews)
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app_lock::watch(app.handle());
@@ -119,6 +145,9 @@ pub fn run() {
         .on_page_load(|view, load| {
             if matches!(load.event(), tauri::webview::PageLoadEvent::Started) {
                 app_lock::lock_window(view.app_handle(), false);
+                view.state::<access_preview::Previews>().reset();
+                view.state::<install::plan::Installs>().reset();
+                view.state::<audit::receipt_check::ReceiptChecks>().reset();
                 view.state::<audit::Audits>().shutdown();
                 view.state::<sessions::Sessions>().shutdown();
                 view.state::<history::Recordings>().reset();
@@ -128,10 +157,16 @@ pub fn run() {
             window_state::track(window, event);
             if matches!(event, tauri::WindowEvent::Focused(false))
                 && !app_lock::login_sheet_active()
+                && !preview_dialog::owns_focus()
             {
                 app_lock::lock_window(window.app_handle(), true);
             }
             if matches!(event, tauri::WindowEvent::Destroyed) {
+                window.state::<access_preview::Previews>().reset();
+                window.state::<install::plan::Installs>().reset();
+                window
+                    .state::<audit::receipt_check::ReceiptChecks>()
+                    .reset();
                 window.state::<audit::Audits>().shutdown();
                 window.state::<sessions::Sessions>().shutdown();
                 window.state::<history::Recordings>().reset();
@@ -141,7 +176,7 @@ pub fn run() {
         .manage(agent::AgentTasks::default())
         .manage(plans::Registry::<changes::LocalPlan>::default())
         .manage(plans::Registry::<changes::IncludeChange>::default())
-        .manage(plans::Registry::<install::Pending>::default())
+        .manage(install::plan::Installs::default())
         .invoke_handler(move |invoke| {
             let allowed = invoke
                 .message
@@ -160,6 +195,9 @@ pub fn run() {
         .expect("не удалось запустить приложение")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<access_preview::Previews>().reset();
+                app.state::<install::plan::Installs>().reset();
+                app.state::<audit::receipt_check::ReceiptChecks>().reset();
                 window_state::persist(app, &commands::app_paths().data_dir);
                 app.state::<audit::Audits>().shutdown();
                 app.state::<sessions::Sessions>().shutdown();

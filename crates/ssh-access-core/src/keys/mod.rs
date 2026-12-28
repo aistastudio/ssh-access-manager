@@ -116,12 +116,18 @@ pub fn private_sibling(public: &Path) -> Option<PathBuf> {
 /// даже у защищённых ключей. Читаем только до конца публичного блока,
 /// без копий файла и без привилегии создания символьных ссылок на Windows.
 fn embedded_fingerprint(path: &Path) -> Option<String> {
+    openssh_public_header(fs::File::open(path).ok()?).map(|(fingerprint, _)| fingerprint)
+}
+
+/// Reads the public fingerprint and cipher flag from an already approved handle.
+/// A header is a discovery hint only. It cannot prove possession of a signing key.
+pub fn openssh_public_header(file: fs::File) -> Option<(String, bool)> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use std::io::{BufRead, BufReader, Read};
 
-    let mut file = BufReader::new(fs::File::open(path).ok()?.take(16 * 1024));
+    let mut file = BufReader::with_capacity(64, file.take(16 * 1024));
     let mut marker = String::new();
-    file.read_line(&mut marker).ok()?;
+    file.by_ref().take(64).read_line(&mut marker).ok()?;
     if marker.trim_end() != "-----BEGIN OPENSSH PRIVATE KEY-----" {
         return None;
     }
@@ -149,7 +155,9 @@ fn embedded_fingerprint(path: &Path) -> Option<String> {
         return None;
     }
     // Сначала три строки SSH (ciphername, kdfname, kdfoptions), затем число ключей.
-    for _ in 0..3 {
+    let cipher_len = u32::from_be_bytes(take(4)?.try_into().ok()?);
+    let encrypted = take(cipher_len as usize)? != b"none";
+    for _ in 0..2 {
         let len = u32::from_be_bytes(take(4)?.try_into().ok()?);
         take(len as usize)?;
     }
@@ -158,7 +166,7 @@ fn embedded_fingerprint(path: &Path) -> Option<String> {
     }
     let len = u32::from_be_bytes(take(4)?.try_into().ok()?);
     let public = take(len as usize)?;
-    (!public.is_empty()).then(|| fingerprint_of_blob(&public))
+    (!public.is_empty()).then(|| (fingerprint_of_blob(&public), encrypted))
 }
 
 /// ssh-keygen -lf может предпочесть соседний .pub. Сверяем результат с
@@ -685,6 +693,9 @@ mod tests {
                 .status()
                 .unwrap()
                 .success());
+            let (fp, encrypted) = openssh_public_header(fs::File::open(&path).unwrap()).unwrap();
+            assert_eq!(fp, private_fingerprint(&path).unwrap());
+            assert_eq!(encrypted, !passphrase.is_empty());
         }
         set_mode(&dir.path().join("plain"), 0o644);
         set_mode(&dir.path().join("plain.pub"), 0o664);

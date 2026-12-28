@@ -90,7 +90,12 @@ const fs = require("fs");
             },
           ],
           read_public_key: "fixture-A",
-          plan_install_own_key: { diff: "+fixture-A", plan_id: "install", already_present: false },
+          plan_install_own_key: {
+            plan_id: "install", digest: "6".repeat(64), already_present: false, blocked: false,
+            create_directory: true, expires_at_ms: Date.now() + 600000, host_fingerprint: "SHA256:host",
+            public_key: "ssh-ed25519 fixture-public", script: "fixture installer script",
+          },
+          cancel_install_own_key: null,
           apply_install_own_key: { verified: false, message: "probe" },
           parse_target: { host: "home.example", port: 22, user: null },
           connection_plan: {
@@ -142,7 +147,7 @@ const fs = require("fs");
         };
         Object.assign(mocks, {
           list_profiles:
-            mode === "empty"
+            mode === "empty" || mode === "winProbe"
               ? []
               : [
                   p1,
@@ -162,7 +167,7 @@ const fs = require("fs");
           terminal_fonts: ["0xProto Nerd Font", "0xProto Nerd Font Mono", "0xProto Nerd Font Propo", "Menlo", "Courier New", "Arial"],
           terminal_catalog: {
             selected: "system",
-            platform: "macos",
+            platform: mode === "winProbe" ? "windows" : "macos",
             apps: [
               { id: "system", name: "Terminal", selectable: true },
               { id: "iterm2", name: "iTerm2", selectable: true },
@@ -182,7 +187,7 @@ const fs = require("fs");
         mocks.inventory_keys[1].key_type = "ssh-ed25519";
         mocks.inventory_keys[1].comment = "alex@laptop";
         mocks.agent_state.socket = "/tmp/example.socket";
-        mocks.plan_install_own_key.fingerprint = "SHA256:fixture";
+        mocks.plan_install_own_key.fingerprint = p1.host_key_fingerprint;
         mocks.plan_install_own_key.command_preview =
           "alex@home.example:22 · ~/.ssh/authorized_keys";
         mocks.inventory_keys[0].fingerprint = mocks.inventory_keys[1].fingerprint =
@@ -328,6 +333,10 @@ const fs = require("fs");
         let cachedAudit = null;
         let nextAudit = 0;
         const preparedAudits = new Map();
+        const preparedPreviews = new Map();
+        const stalePreview = { code: "PlanStale", message: "Просмотр устарел или уже закрыт. Подготовьте новый просмотр." };
+        window.previewReads = 0;
+        let nextPreview = 0;
         let runningAudit = null;
         const pinChanged = { code: "HostKeyChanged", message: "Ключ хоста не подтверждён, изменился или отозван. Сверьте его независимо." };
         let nextSession = 0;
@@ -336,10 +345,11 @@ const fs = require("fs");
         window.finishSession = (id, exit) => readers.get(id)({ data: "", exit });
         const lockedAtLaunch = ["locked","autoTouch","passwordOnly"].includes(mode);
         let protection = {enabled:lockedAtLaunch, locked:lockedAtLaunch, manual:false, minutes:5, blur:false,
-          mac:mode !== "winLock", touch:lockedAtLaunch && mode !== "passwordOnly", revision:0};
+          mac:!["winLock","winProbe"].includes(mode), touch:lockedAtLaunch && mode !== "passwordOnly", revision:0};
         window.touchPrompts = 0;
         window.allowTouch = mode === "autoTouch";
         window.lockTest = (manual = false) => {
+          preparedPreviews.clear();
           protection = {...protection, locked:true, manual, revision:protection.revision+1};
           window.lockListener?.({payload:protection});
         };
@@ -368,6 +378,23 @@ const fs = require("fs");
               protection = {...protection,locked:false,manual:false,revision:protection.revision+1};
               return {...protection};
             }
+            if (cmd === "cancel_access_preview") {
+              calls.push([cmd, args]);
+              if (protection.locked) throw {code:"AppLocked"};
+              const entry = preparedPreviews.get(args.planId);
+              if (!entry || entry.plan.digest !== args.digest) throw stalePreview;
+              preparedPreviews.delete(args.planId);
+              return;
+            }
+            if (cmd === "cancel_access_receipt_check" || cmd === "cancel_preview_backup") {
+              calls.push([cmd, args]);
+              if (cmd === "cancel_preview_backup") {
+                for (const entry of preparedPreviews.values()) {
+                  if (entry.backup?.requestId === args.requestId) delete entry.backup;
+                }
+              }
+              return;
+            }
             if (protection.locked) throw {code:"AppLocked"};
             if (cmd === "save_app_lock") {
               if (protection.enabled && args.current !== "local sample phrase") throw Error("Неверный пароль приложения.");
@@ -376,6 +403,123 @@ const fs = require("fs");
               return {...protection};
             }
             calls.push([cmd, args]);
+            if (cmd === "inventory_keys" && window.holdInstallKeys)
+              await new Promise(resolve => { window.resumeInstallKeys = resolve; });
+            if (cmd === "apply_install_own_key" && window.installError) throw window.installError;
+            if (cmd === "list_access_receipts") {
+              if (!protection.enabled || args.revision !== protection.revision) throw {code:"AppLocked"};
+              if (window.receiptError) throw {code:window.receiptError, message:"hidden-vault-error"};
+              const rows = window.receipts ?? [];
+              if (window.delayReceipts) await new Promise(resolve => { window.finishReceipts = resolve; });
+              return rows;
+            }
+            if (cmd === "check_access_receipt") {
+              if (!protection.enabled || args.revision !== protection.revision) throw {code:"AppLocked"};
+              if (window.receiptCheckError) throw {code:window.receiptCheckError, message:"hidden-check-error"};
+              const result = window.receiptCheckResult ?? {
+                checked_at_ms: 1700000100000, file:"desired", listed:true, login:"candidate", context_changed:false,
+              };
+              if (window.delayReceiptCheck) await new Promise(resolve => { window.finishReceiptCheck = resolve; });
+              return result;
+            }
+            if (cmd === "check_receipt_marker") {
+              if (!protection.enabled || args.revision !== protection.revision) throw {code:"AppLocked"};
+              const error = window.receiptMarkerError;
+              const result = {
+                checked_at_ms: 1700000300000, status:"matched", phase:"pending", updated_at_ms:1700000098000,
+                ...window.receiptMarkerResult,
+              };
+              if (window.delayReceiptMarker) await new Promise(resolve => { window.finishReceiptMarker = resolve; });
+              if (error) throw {code:error, message:"hidden-marker-error"};
+              return result;
+            }
+            if (cmd === "list_receipt_login_keys" || cmd === "verify_receipt_login") {
+              if (!protection.enabled || args.revision !== protection.revision) throw {code:"AppLocked"};
+              if (cmd === "list_receipt_login_keys") {
+                const keys = window.receiptLoginKeys ?? [];
+                const error = window.receiptListError;
+                if (window.delayReceiptKeys) await new Promise(resolve => { window.finishReceiptKeys = resolve; });
+                if (error) throw {code:error};
+                return keys;
+              }
+              if (window.receiptLoginError) throw {code:window.receiptLoginError, message:"hidden-login-error"};
+              const key = window.receiptLoginKeys?.find(entry =>
+                entry.path === args.privatePath && entry.fingerprint === args.fingerprint);
+              if (!key) throw {code:"SelectedKeyMismatch"};
+              if (key.encrypted && !args.useAgent) throw {code:"KeyLocked"};
+              if (args.useAgent !== key.encrypted) throw {code:"SelectedKeyMismatch"};
+              if (window.delayReceiptLogin) await new Promise(resolve => { window.finishReceiptLogin = resolve; });
+              const checkedAt = key.login === "profile" ? 1700000350000
+                : args.useAgent ? 1700000400000 : 1700000200000;
+              return {checked_at_ms: checkedAt, login: key.login};
+            }
+            if (cmd === "observe_host_key" && window.probeError) throw window.probeError;
+            if (cmd === "plan_profile_change" && window.planChangeError) throw window.planChangeError;
+            if (cmd === "apply_profile_change" && window.applyChangeError) throw window.applyChangeError;
+            if (cmd === "prepare_access_preview") {
+              if (args.revision !== protection.revision) throw {code:"AppLocked"};
+              if (window.previewPrepareError) throw window.previewPrepareError;
+              const profile = mocks.list_profiles.find((entry) => entry.alias === args.shown?.alias);
+              const key = mocks.inventory_keys.find((entry) => entry.path === args.privatePath);
+              if (!profile || !key || Object.keys(profile).some((field) => profile[field] !== args.shown[field]) ||
+                key.fingerprint !== args.keyFingerprint)
+                throw stalePreview;
+              const time = Date.now();
+              const present = !!window.previewAlreadyPresent;
+              const plan = {
+                plan_id: present ? null : `fixture-preview-${++nextPreview}`,
+                digest: present ? null : String(nextPreview).padStart(64, "0"),
+                created_at_ms: time, expires_at_ms: present ? null : time + (window.previewTtlMs ?? 600000),
+                host: profile.host, port: profile.port, user: profile.user,
+                host_fingerprint: profile.host_key_fingerprint, key_fingerprint: key.fingerprint,
+                source: "192.0.2.20", already_present: present,
+                create_directory: false, create_file: false, separator: !present,
+                before: "a".repeat(64), proposed: (present ? "a" : "c").repeat(64),
+                script: "fixture read-only authorized_keys script",
+              };
+              if (window.holdPreview) await new Promise(resolve => { window.releasePreview = resolve; });
+              if (plan.plan_id) preparedPreviews.set(plan.plan_id, { plan, revision: args.revision, reviewing: false });
+              return plan;
+            }
+            if (cmd === "list_preview_backups" || cmd === "verify_preview_backup") {
+              const entry = preparedPreviews.get(args.planId);
+              if (!entry || entry.reviewing || entry.revision !== args.revision || protection.revision !== args.revision ||
+                  entry.plan.digest !== args.digest || entry.plan.expires_at_ms <= Date.now()) throw stalePreview;
+              if (cmd === "list_preview_backups") return window.backupChoices ?? [];
+              if (!window.backupChoices.some(({profile, fingerprint, encrypted}) =>
+                profile.id === args.shown.id && fingerprint === args.fingerprint && encrypted === args.useAgent)) throw stalePreview;
+              const attempt = { requestId: args.requestId, checkedAt: null };
+              entry.backup = attempt;
+              if (window.backupError) throw window.backupError;
+              if (window.holdBackup) await new Promise(resolve => { window.finishBackup = resolve; });
+              attempt.checkedAt = window.previewBackupCheckedAt ?? Date.now();
+              return {checked_at_ms: attempt.checkedAt, fingerprint: args.fingerprint, use_agent: args.useAgent};
+            }
+            if (cmd === "recheck_access_preview") {
+              if (args.revision !== protection.revision) throw {code:"AppLocked"};
+              if (args.language !== "ru" && args.language !== "en") throw Error("Missing native review language");
+              const entry = preparedPreviews.get(args.planId);
+              if (!entry || entry.reviewing || entry.revision !== args.revision ||
+                  entry.plan.digest !== args.digest || entry.plan.host !== args.host || entry.plan.expires_at_ms <= Date.now()) {
+                throw stalePreview;
+              }
+              entry.reviewing = true;
+              const approved = window.holdPreviewReview
+                ? await new Promise(resolve => { window.finishPreviewReview = resolve; })
+                : true;
+              if (protection.locked || args.revision !== protection.revision) throw {code:"AppLocked"};
+              if (preparedPreviews.get(args.planId) !== entry || entry.plan.expires_at_ms <= Date.now()) throw stalePreview;
+              preparedPreviews.delete(args.planId);
+              if (!approved) return null;
+              if (window.previewRecheckError) throw window.previewRecheckError;
+              const checkedAt = entry.backup?.requestId === args.backupRequestId ? entry.backup?.checkedAt ?? null : null;
+              window.previewReads++;
+              if (window.holdPreviewRead) await new Promise(resolve => { window.finishPreviewRead = resolve; });
+              if (window.previewReadError) throw window.previewReadError;
+              return window.previewConflict
+                ? { conflict: true, current: null, changed: ["source", "content"], backup_checked_at_ms: checkedAt }
+                : { conflict: false, current: entry.plan.before, changed: [], backup_checked_at_ms: checkedAt };
+            }
             if (cmd === "session_secret_saved") return mode === "savedLogin" && !window.forgotLogin;
             if (cmd === "forget_session_secret") { window.forgotLogin = true; return; }
             if (cmd === "read_clipboard_fingerprint") {
@@ -556,6 +700,21 @@ const fs = require("fs");
               const started = Date.now() - 15000;
               const base = { started, ended: started + 1800, port:22, host:"home.example", alias:"home", user:"alex", error:null, exit:null };
               const entries = [
+                {...base, id:"23", status:"failed", kind:"preview_backup_agent", error:"AgentKeyMissing"},
+                {...base, id:"22", status:"failed", kind:"preview_backup_agent", error:"PartialCoverage"},
+                {...base, id:"21", status:"done", kind:"preview_backup_agent"},
+                {...base, id:"20", status:"failed", kind:"preview_backup", error:"PartialCoverage"},
+                {...base, id:"19", status:"done", kind:"preview_backup"},
+                {...base, id:"18", status:"done", kind:"receipt_marker"},
+                {...base, id:"17", status:"failed", kind:"receipt_marker", error:"PartialCoverage"},
+                {...base, id:"16", status:"failed", kind:"receipt_login", error:"KeyLocked"},
+                {...base, id:"15", status:"done", kind:"receipt_agent_login"},
+                {...base, id:"14", status:"failed", kind:"receipt_agent_login", error:"AgentUnavailable"},
+                {...base, id:"13", status:"failed", kind:"receipt_agent_login", error:"AGENT_KEY_MISSING"},
+                {...base, id:"12", status:"failed", kind:"receipt_agent_login", error:"AgentSignFailed"},
+                {...base, id:"11", status:"done", kind:"receipt_login"},
+                {...base, id:"10", status:"done", kind:"receipt_check"},
+                {...base, id:"9", status:"done", kind:"access_preview"},
                 {...base, id:"8", status:"done", kind:"audit_extended"},
                 {...base, id:"7", status:"done", kind:"audit"},
                 {...base, id:"6", status:"running", kind:"embedded", ended:null},
@@ -644,6 +803,114 @@ const fs = require("fs");
         ),
         [],
       );
+    await boot("winProbe");
+    await click("Подключиться к серверу");
+    await fill("Адрес или user@host", "home.example");
+    await fill("Имя пользователя", "alex");
+    await p.keyboard.press("Enter");
+    await click("Далее");
+    await p.evaluate(() => {
+      window.probeError = { code:"Io", message:"Сервер отклонил соединение. Проверьте номер порта и состояние службы SSH." };
+    });
+    await click("Проверить ключ сервера");
+    await p.getByRole("alert").filter({hasText:"Сервер отклонил соединение"}).waitFor();
+    assert(await button("Показать изменения").isDisabled());
+    const hostPin = "SHA256:+/CUr/tnlVuLBh6xiMWIWeQwUYrqDMXQwCDl/wa2BVk";
+    await p.evaluate(fp => {
+      window.probeError = null;
+      mocks.observe_host_key.changed = false;
+      mocks.observe_host_key.scan_complete = false;
+      mocks.observe_host_key.observed_fingerprints = ["ssh-ed25519 " + fp];
+      mocks.host_trust.status = "Unverified";
+    }, hostPin);
+    await click("Проверить ключ сервера");
+    await p.getByText(/Сервер ответил не на все запросы ключей/).waitFor();
+    assert(await button("Показать изменения").isDisabled());
+    await input.fill("256 " + hostPin + " host (ED25519)");
+    await p.evaluate(() => {
+      window.planChangeError = { code:"Io", message:"Сервер не ответил вовремя. Проверьте адрес, порт и подключение к сети." };
+    });
+    await click("Показать изменения");
+    await p.getByRole("alert").filter({hasText:"Сервер не ответил вовремя"}).waitFor();
+    assert.equal(await input.inputValue(), hostPin);
+    await p.evaluate(() => { window.planChangeError = null; });
+    await click("Показать изменения");
+    assert.equal((await last("plan_profile_change")).fingerprint, hostPin);
+    assert.equal((await last("plan_profile_change")).hostKeyType, "ssh-ed25519");
+    await p.evaluate(() => {
+      window.applyChangeError = {
+        code:"HostKeyChanged",
+        message:"Ключ хоста не подтверждён, изменился или отозван. Сверьте его независимо.",
+      };
+    });
+    await click("Сохранить профиль");
+    await p.getByRole("alert").filter({hasText:"Ключ хоста не подтверждён"}).waitFor();
+    assert(await button("Показать изменения").isDisabled());
+    assert.equal(await input.count(), 0);
+    await p.evaluate(() => { window.applyChangeError = null; });
+    await click("Проверить ключ сервера");
+    await input.fill("ssh-ed25519 " + hostPin);
+    await click("Показать изменения");
+    await click("Сохранить профиль");
+    assert.deepEqual(await last("apply_profile_change"), { planId:"change" });
+    // The card verifies the same canonical fingerprint without signing in.
+    await button("Сверить и показать план").waitFor();
+    await input.fill("SHA256:short");
+    assert(await button("Сверить и показать план").isDisabled());
+    await input.fill("256 " + hostPin + " host (ED25519)");
+    await click("Сверить и показать план");
+    assert.deepEqual(await last("plan_profile_change"), {
+      draft: null, alias: "web", fingerprint: hostPin, verifyIdentity: undefined, source: undefined,
+      hostKeyType: undefined,
+    });
+    await p.evaluate(fp => {
+      mocks.host_trust.status = "Verified";
+      mocks.apply_profile_change = { ...mocks.apply_profile_change, host_key_verified: true, host_key_fingerprint: fp };
+    }, hostPin);
+    await click("Сохранить отпечаток");
+    await p.getByText("Ключ сервера сверен").first().waitFor();
+    assert.equal(await last("open_terminal_ssh"), undefined);
+    assert.equal(await last("verify_profile_login"), undefined);
+    console.log("PASS Windows partial scan, retries, stale fingerprint and saving from the wizard and server card");
+    for (const encrypted of [true, false]) {
+      await boot("winProbe");
+      await p.evaluate(({encrypted, hostPin}) => {
+        mocks.inventory_keys[0].encrypted = encrypted;
+        mocks.inventory_keys[0].fingerprint = "SHA256:fixture";
+        mocks.observe_host_key.changed = false;
+        mocks.observe_host_key.observed_fingerprints = ["ssh-ed25519 " + hostPin];
+      }, { encrypted, hostPin });
+      await click("Подключиться к серверу");
+      await fill("Адрес или user@host", "home.example");
+      await fill("Имя пользователя", "alex");
+      await p.keyboard.press("Enter");
+      await p.getByRole("radio", { name: /У меня уже есть ключ/ }).check();
+      await p.getByLabel("Ключ на этом устройстве").selectOption("/demo/id_review");
+      await click("Проверить ключ сервера");
+      await input.waitFor();
+      const loginCheck = p.getByRole("checkbox", { name: /Проверить вход выбранным ключом/ });
+      if (!encrypted) {
+        assert(await loginCheck.isChecked());
+        await loginCheck.uncheck();
+      }
+      const next = exact("Показать изменения");
+      assert(await next.isDisabled());
+      await input.fill(hostPin);
+      if (encrypted) await p.getByText(/Этот ключ защищён парольной фразой/).waitFor();
+      await next.click();
+      const unchecked = await last("plan_profile_change");
+      assert.equal(unchecked.verifyIdentity, undefined);
+      await p.getByText(/Профиль будет сохранён без подтверждения входа/).waitFor();
+      if (encrypted) continue;
+      await click("Назад");
+      await loginCheck.check();
+      await click("Проверить вход и показать план");
+      const plan = await last("plan_profile_change");
+      assert.equal(plan.fingerprint, hostPin);
+      assert.equal(plan.verifyIdentity, "SHA256:fixture");
+      await p.getByText(/Вход подтверждён выбранным ключом/).waitFor();
+    }
+    console.log("PASS Windows distinguishes host verification, a protected key and a tested sign-in");
     await boot("empty");
     await click("Подключиться к серверу");
     await fill("Адрес или user@host", "home.example");
@@ -668,11 +935,70 @@ const fs = require("fs");
     console.log("PASS create, host mismatch, fingerprint selection, password verification");
     await click("Установить свой ключ");
     await click("Подготовить план");
+    const installHost = p.getByLabel(/^Имя хоста из плана/);
+    await installHost.waitFor();
+    const firstInstall = await last("plan_install_own_key");
+    assert.equal(firstInstall.shown.alias, "web");
+    assert.equal(firstInstall.keyFingerprint, await p.evaluate(() => mocks.inventory_keys[0].fingerprint));
+    assert(await exact("Установить").isDisabled());
+    await installHost.fill("different.example");
+    assert(await exact("Установить").isDisabled());
+    await installHost.fill(firstInstall.shown.host);
     await exact("Установить").click();
     await p.getByText("probe").waitFor();
-    assert.deepEqual(await last("apply_install_own_key"), { planId: "install" });
+    assert.deepEqual(await last("apply_install_own_key"), {
+      planId: "install", digest: "6".repeat(64), host: firstInstall.shown.host,
+      revision: firstInstall.revision, language: "ru",
+    });
     assert.equal(await button(/Использовать проверенный/).count(), 0);
+    await p.evaluate(() => { mocks.plan_install_own_key.blocked = true; });
+    await click("Подготовить план");
+    await exact("Скопировать открытый ключ").click();
+    assert.equal(await p.evaluate(() => window.copied), "ssh-ed25519 fixture-public");
+    assert.equal(await exact("Установить").count(), 0);
+    assert.equal(await p.evaluate(() => calls.filter(([cmd]) => cmd === "apply_install_own_key").length), 1);
+    await p.evaluate(() => {
+      Object.assign(mocks.plan_install_own_key, { blocked: false, already_present: true, plan_id: "login-only" });
+    });
+    await exact("Проверить файл снова").click();
+    await p.locator('dialog[aria-labelledby="install-title"]').getByRole("button", {name:"Проверить вход",exact:true}).click();
+    await p.getByText("probe").waitFor();
+    assert.equal((await last("apply_install_own_key")).planId, "login-only");
+    await p.evaluate(() => {
+      Object.assign(mocks.plan_install_own_key, { already_present: false, plan_id: "decline" });
+      mocks.apply_install_own_key = null;
+    });
+    await click("Подготовить план");
+    await installHost.fill(firstInstall.shown.host);
+    await exact("Установить").click();
+    await p.getByText(/Установка отменена/).waitFor();
+    assert.equal(await exact("Установить").count(), 0);
+    await click("Подготовить план");
+    await installHost.waitFor();
+    assert.equal(await installHost.inputValue(), "");
+    await p.evaluate(() => { window.installError = { code: "PlanStale" }; });
+    await installHost.fill(firstInstall.shown.host);
+    await exact("Установить").click();
+    await p.getByText("Текущая версия не подтверждена").waitFor();
+    assert.equal(await exact("Установить").count(), 0);
+    await p.evaluate(() => { window.installError = null; });
+    await click("Подготовить план");
+    await installHost.waitFor();
+    await exact("Создать новый ключ").click();
+    const newInstallKey = p.locator('dialog[aria-labelledby="keygen-title"]');
+    await newInstallKey.waitFor();
+    await p.evaluate(() => { window.holdInstallKeys = true; });
+    await newInstallKey.locator("[data-close]").click();
+    await p.waitForFunction(() => !!window.resumeInstallKeys);
+    assert(await exact("Подготовить план").isDisabled());
+    await p.evaluate(() => { window.holdInstallKeys = false; window.resumeInstallKeys(); });
+    await exact("Подготовить план").click();
+    await installHost.waitFor();
+    const cancels = await p.evaluate(() => calls.filter(([cmd]) => cmd === "cancel_install_own_key").length);
     await escape();
+    await p.waitForFunction(count => calls.filter(([cmd]) => cmd === "cancel_install_own_key").length === count + 1, cancels);
+    assert.deepEqual(await last("cancel_install_own_key"), {planId:"decline", digest:"6".repeat(64)});
+    console.log("PASS install binds the typed host, declines safely, preserves existing files and allows login-only checks");
     await click("Удалить профиль");
     await click("Отмена");
     assert.equal(
@@ -680,6 +1006,1283 @@ const fs = require("fs");
       1,
     );
     console.log("PASS single-use IPC, unverified login, cancel delete");
+
+    await p.evaluate(() => {
+      mocks.apply_install_own_key = { verified: true, message: "login OK", profile_plan: { plan_id:"switch", diff:"fixture" } };
+      window.applyChangeError = { code:"HostKeyChanged", message:"Доверие к хосту утрачено" };
+    });
+    await click("Установить свой ключ");
+    await click("Подготовить план");
+    await installHost.fill(firstInstall.shown.host);
+    await exact("Установить").click();
+    await exact("Использовать проверенный ключ").click();
+    await p.locator('dialog[aria-labelledby="install-title"]').waitFor({state:"hidden"});
+    assert.equal(await button(/Установить свой ключ/).count(), 0);
+    assert.equal((await last("apply_profile_change")).planId, "switch");
+    console.log("PASS a rejected profile switch after sign-in revokes trust in the server card");
+
+    await boot();
+    const receipts = exact("Квитанции об изменении доступа");
+    const receiptPanel = p.locator(".access-receipts");
+    await receipts.click();
+    await receiptPanel.getByText(/Чтобы просмотреть защищённую историю/).waitFor();
+    assert.equal(await last("list_access_receipts"), undefined);
+    await boot("passwordOnly");
+    await fill("Пароль приложения", "local sample phrase");
+    await exact("Разблокировать").click();
+    await receipts.waitFor();
+    assert.equal(await last("list_access_receipts"), undefined);
+    await receipts.click();
+    await receiptPanel.getByText(/Сохранённых квитанций нет/).waitFor();
+    assert.deepEqual(await last("list_access_receipts"), {
+      revision: 1, shown: await p.evaluate(() => mocks.list_profiles[0]),
+    });
+    await p.evaluate(() => {
+      window.receipts = ["unknown", "committed", "disputed", "rolled_back", "unassessed"].map((outcome, i) => ({
+        receipt_id: String(i).repeat(64), outcome, pin_matches: i !== 2, held: i === 2,
+        historical_outcome: i === 0 ? "committed" : null,
+        started_at_ms: 1700000000000 - i * 3600000,
+        checked_at_ms: i === 4 ? null : 1700000090000,
+        verified_at_ms: i === 1 || i === 3 ? 1700000080000 : null,
+      }));
+      window.receiptLoginKeys = [
+        {path:"/demo/id_review", name:"id_review", fingerprint:"SHA256:original", login:"profile", encrypted:false},
+        {path:"/demo/id_candidate", name:"id_candidate", fingerprint:"SHA256:candidate", login:"candidate", encrypted:false},
+        {path:"/demo/id_candidate_locked", name:"id_candidate_locked", fingerprint:"SHA256:candidate", login:"candidate", encrypted:true},
+      ];
+    });
+    const reread = exact("Перечитать историю");
+    await reread.click();
+    await receiptPanel.getByText("Результат последней проверки неясен", {exact:true}).waitFor();
+    assert.equal(await receiptPanel.getByRole("listitem").count(), 5);
+    assert.equal(await receiptPanel.locator("time").count(), 11);
+    assert.equal(await receiptPanel.locator(".access-receipt-flag").count(), 2);
+    assert.equal(await last("check_access_receipt"), undefined);
+    assert.equal(await last("check_receipt_marker"), undefined);
+    assert.equal(await last("list_receipt_login_keys"), undefined);
+    assert.equal(await last("verify_receipt_login"), undefined);
+    const receiptRow = (index) => receiptPanel.getByRole("listitem").nth(index);
+    const recovery = (index) => receiptRow(index).locator(".receipt-recovery");
+    const recoveryEvidence = (index, source) => recovery(index).locator(`.receipt-recovery-evidence > [data-source="${source}"]`);
+    const recoveryNext = (index) => recovery(index).locator(".receipt-recovery-next");
+    const breakdown = (index) => recovery(index).locator(".receipt-recovery-details");
+    const waitForAccess = (index, access) =>
+      receiptRow(index).locator(`.receipt-recovery[data-access="${access}"]`).waitFor();
+    const waitForRecoveryStatus = (index, status) =>
+      receiptRow(index).locator(`.receipt-recovery[data-status="${status}"]`).waitFor();
+    const assertRecoveryEvidence = async (index, source, state, ...times) => {
+      if (await breakdown(index).getAttribute("open") === null) await breakdown(index).locator("summary").click();
+      const evidence = recoveryEvidence(index, source);
+      await evidence.and(p.locator(`[data-state="${state}"]`)).waitFor();
+      assert.deepEqual(await evidence.locator("time").evaluateAll(nodes => nodes.map(node => node.dateTime)),
+        times.map(ms => new Date(ms).toISOString()), `Receipt ${index} ${source} timestamps`);
+    };
+    const openReceiptDetails = async (index, source) => {
+      const details = receiptRow(index).locator(`.receipt-result-details[data-source="${source}"]`);
+      await details.locator("summary").waitFor();
+      if (await details.getAttribute("open") === null) await details.locator("summary").click();
+    };
+    const checkReceipt = (index) => receiptRow(index).getByRole("button", {name:"Проверить текущее состояние по SSH", exact:true});
+    const checkResult = (index) => receiptRow(index).locator(".access-receipt-check-result");
+    const markerCheck = (index, name = "Сверить маркер по SSH") => receiptRow(index).getByRole("button", {name, exact:true});
+    const markerResult = (index) => receiptRow(index).locator(".access-receipt-marker-result");
+    const loginOpen = (index) => receiptRow(index).getByRole("button", {name:"Проверить вход одним ключом", exact:true});
+    const loginVerify = (index) => receiptRow(index).getByRole("button", {name:"Проверить вход по SSH", exact:true});
+    const agentVerify = (index) => receiptRow(index).getByRole("button", {name:"Проверить вход через SSH-агент", exact:true});
+    const loginSelect = (index) => receiptRow(index).getByRole("combobox", {name:"Ключ на этом устройстве", exact:true});
+    const loginResult = (index) => receiptRow(index).locator(".access-receipt-login-result");
+    const beginDelayedReceiptCheck = async (index) => {
+      await p.evaluate(() => { window.delayReceiptCheck = true; });
+      await checkReceipt(index).click();
+      await p.waitForFunction(() => !!window.finishReceiptCheck);
+      return (await last("check_access_receipt")).requestId;
+    };
+    const finishDelayedReceiptCheck = () => p.evaluate(() => {
+      window.finishReceiptCheck();
+      window.finishReceiptCheck = null;
+      window.delayReceiptCheck = false;
+    });
+    const beginDelayedReceiptMarker = async (index) => {
+      await p.evaluate(() => { window.delayReceiptMarker = true; });
+      await markerCheck(index).click();
+      await p.waitForFunction(() => !!window.finishReceiptMarker);
+      return (await last("check_receipt_marker")).requestId;
+    };
+    const finishDelayedReceiptMarker = () => p.evaluate(() => {
+      window.finishReceiptMarker();
+      window.finishReceiptMarker = null;
+      window.delayReceiptMarker = false;
+    });
+    const beginDelayedReceiptLogin = async (index, useAgent = false) => {
+      await p.evaluate(() => { window.delayReceiptLogin = true; });
+      if (await loginOpen(index).getAttribute("aria-expanded") === "false") await loginOpen(index).click();
+      await loginSelect(index).selectOption(useAgent ? "/demo/id_candidate_locked" : "/demo/id_candidate");
+      await (useAgent ? agentVerify(index) : loginVerify(index)).click();
+      await p.waitForFunction(() => !!window.finishReceiptLogin);
+      return (await last("verify_receipt_login")).requestId;
+    };
+    const finishDelayedReceiptLogin = () => p.evaluate(() => {
+      window.finishReceiptLogin();
+      window.finishReceiptLogin = null;
+      window.delayReceiptLogin = false;
+    });
+    assert.equal(await receiptPanel.locator(".receipt-recovery").count(), 5);
+    assert.equal(await receiptPanel.locator(".receipt-recovery :is(button,a,input,select,form)").count(), 0);
+    assert.equal(await receiptPanel.locator("details[open]").count(), 0);
+    const about = receiptPanel.locator(".access-receipts-about");
+    assert.equal(await breakdown(0).locator("summary").getAttribute("aria-describedby"),
+      await receiptRow(0).locator(".access-receipt-id").getAttribute("id"));
+    const beforeDetails = await p.evaluate(() => calls.length);
+    await about.locator("summary").press("Enter");
+    await about.getByText(/Для сверки маркера приложение открывает отдельный SSH-сеанс/).waitFor();
+    await about.locator("summary").press("Space");
+    assert.equal(await about.getAttribute("open"), null);
+    await breakdown(0).locator("summary").press("Enter");
+    await recoveryEvidence(0, "stored").waitFor();
+    await receiptPanel.getByText(/По сохранённым данным изменение применили/).waitFor();
+    await breakdown(0).locator("summary").press("Space");
+    assert(await recoveryEvidence(0, "stored").isHidden());
+    assert.equal(await p.evaluate(() => calls.length), beforeDetails, "Disclosures must not start any checks");
+    await waitForAccess(0, "unchecked");
+    await waitForAccess(2, "blocked");
+    if (process.env.UX_SCREEN) await receiptRow(0).screenshot({path:process.env.UX_SCREEN + "/receipt.png"});
+    await waitForRecoveryStatus(0, "checkFile");
+    await recoveryNext(0).filter({hasText:"Сравните файл authorized_keys с квитанцией по SSH."}).waitFor();
+    await waitForRecoveryStatus(1, "checkFile");
+    await waitForRecoveryStatus(2, "blocked");
+    await assertRecoveryEvidence(0, "stored", "unknown", 1700000000000, 1700000090000);
+    await assertRecoveryEvidence(1, "stored", "committed", 1699996400000, 1700000090000, 1700000080000);
+    await assertRecoveryEvidence(3, "stored", "rolled_back", 1699989200000, 1700000090000, 1700000080000);
+    await assertRecoveryEvidence(4, "stored", "unassessed", 1699985600000);
+    for (const source of ["file", "marker", "login"]) await assertRecoveryEvidence(0, source, "unchecked");
+    assert(await checkReceipt(2).isDisabled());
+    assert(await loginOpen(2).isDisabled());
+    assert(await markerCheck(2).isDisabled());
+    await checkReceipt(0).click();
+    const checkedReceipt = await last("check_access_receipt");
+    assert.match(checkedReceipt.requestId, /^[0-9a-f]{32}$/);
+    assert.deepEqual(checkedReceipt, {
+      revision: 1, shown: await p.evaluate(() => mocks.list_profiles[0]),
+      receiptId: "0".repeat(64), requestId: checkedReceipt.requestId,
+    });
+    await waitForRecoveryStatus(0, "checkMarker");
+    await waitForAccess(0, "unchecked");
+    await recoveryNext(0).filter({hasText:/совпадает ли серверная запись/}).waitFor();
+    await assertRecoveryEvidence(0, "file", "desired", 1700000100000);
+    await assertRecoveryEvidence(0, "login", "unchecked");
+    await assertRecoveryEvidence(1, "file", "unchecked");
+    assert(await checkResult(0).isHidden());
+    await openReceiptDetails(0, "file");
+    await checkResult(0).getByText("Содержимое совпадает с планом", {exact:true}).waitFor();
+    await checkResult(0).getByText("Найден в этом файле", {exact:true}).waitFor();
+    await checkResult(0).getByText(/Ключ профиля совпадает с добавляемым/).waitFor();
+    await checkResult(0).getByText(/Проверка файла не подтверждает вход добавляемым ключом/).waitFor();
+    assert.equal(await checkResult(0).locator("time").getAttribute("datetime"), "2023-11-14T22:15:00.000Z");
+    await receiptRow(0).getByText("Результат последней проверки неясен", {exact:true}).waitFor();
+    await p.evaluate(() => {
+      window.receiptCheckResult = {
+        checked_at_ms: 1700000110000, file:"different", listed:false, login:"profile", context_changed:true,
+      };
+    });
+    await checkReceipt(1).click();
+    const secondFileCheck = await last("check_access_receipt");
+    assert.notEqual(secondFileCheck.requestId, checkedReceipt.requestId);
+    await waitForRecoveryStatus(1, "stale");
+    await assertRecoveryEvidence(1, "file", "different", 1700000110000);
+    await assertRecoveryEvidence(1, "login", "unchecked");
+    await assertRecoveryEvidence(0, "file", "desired", 1700000100000);
+    await openReceiptDetails(1, "file");
+    await checkResult(1).getByText("Содержимое отличается от состояний в квитанции", {exact:true}).waitFor();
+    await checkResult(1).getByText("Не найден в этом файле", {exact:true}).waitFor();
+    await checkResult(1).getByText(/Параметры подключения или учётной записи отличаются/).waitFor();
+    await checkResult(1).getByText(/Проверка файла не подтверждает вход добавляемым ключом/).waitFor();
+    assert.equal(await checkResult(1).getByText(/Ключ профиля совпадает с добавляемым/).count(), 0);
+    await p.setViewportSize({width: 1000, height: 640});
+    await receiptPanel.waitFor();
+    await noOverflow();
+    await p.setViewportSize({width: 1200, height: 800});
+    const changeLanguage = (language) => p.evaluate(language => {
+      localStorage.setItem("ssh-access.language.v1", language);
+      window.dispatchEvent(new StorageEvent("storage", { key: "ssh-access.language.v1" }));
+    }, language);
+    const callsBeforeReceiptTranslation = await p.evaluate(() => calls.length);
+    await changeLanguage("en");
+    await receiptPanel.getByText("Last check inconclusive", {exact:true}).waitFor();
+    await receiptPanel.getByText(/The saved record indicates the change was applied/).waitFor();
+    await receiptPanel.getByText(/Host key pin differs or is unverified/).waitFor();
+    await checkResult(0).getByText("Contents match the proposed change", {exact:true}).waitFor();
+    await checkResult(1).getByText(/This file check does not verify candidate sign-in/).waitFor();
+    await recoveryNext(0).filter({hasText:/server’s operation record matches/}).waitFor();
+    await recoveryNext(1).filter({hasText:/Review the connection and account settings/}).waitFor();
+    await assertRecoveryEvidence(0, "stored", "unknown", 1700000000000, 1700000090000);
+    await assertRecoveryEvidence(0, "file", "desired", 1700000100000);
+    assert.equal(await p.evaluate(() => calls.length), callsBeforeReceiptTranslation);
+    await changeLanguage("ru");
+    await loginOpen(0).click();
+    await loginSelect(0).waitFor();
+    assert.deepEqual(await last("list_receipt_login_keys"), {
+      revision: 1, shown: checkedReceipt.shown, receiptId: checkedReceipt.receiptId,
+    });
+    assert.equal(await last("verify_receipt_login"), undefined);
+    assert.equal(await loginSelect(0).inputValue(), "");
+    assert(await loginVerify(0).isDisabled());
+    await loginSelect(0).getByRole("option", {name:/Исходный ключ входа.*SHA256:original/}).waitFor({state:"attached"});
+    await loginSelect(0).selectOption("/demo/id_candidate_locked");
+    await receiptRow(0).getByText(/разблокируйте его в системном агенте OpenSSH/).waitFor();
+    assert(await agentVerify(0).isEnabled());
+    assert.equal(await loginVerify(0).count(), 0);
+    await changeLanguage("en");
+    await receiptRow(0).getByText(/Unlock it in the system OpenSSH agent/).waitFor();
+    assert(await receiptRow(0).getByRole("button", {name:"Verify sign-in via SSH agent", exact:true}).isEnabled());
+    assert.equal(await receiptRow(0).locator("input").count(), 0);
+    assert.equal(await last("verify_receipt_login"), undefined);
+    await changeLanguage("ru");
+    await loginSelect(0).selectOption("/demo/id_candidate");
+    assert.equal(await last("verify_receipt_login"), undefined);
+    await assertRecoveryEvidence(0, "login", "unchecked");
+    await receiptRow(0).locator("dd code").getByText("SHA256:candidate", {exact:true}).waitFor();
+    await p.evaluate(() => { window.receiptLoginError = "SelectedKeyMismatch"; });
+    await loginVerify(0).click();
+    const rejectedLogin = await last("verify_receipt_login");
+    await receiptRow(0).getByText(/Выбранный ключ изменился или не соответствует квитанции/).waitFor();
+    await assertRecoveryEvidence(0, "login", "failed");
+    assert(!((await receiptPanel.innerText()).includes("hidden-login-error")));
+    assert.equal(await loginResult(0).count(), 0);
+    await checkResult(0).getByText("Содержимое совпадает с планом", {exact:true}).waitFor();
+    await p.evaluate(() => { window.receiptLoginError = "LoginUnconfirmed"; });
+    await loginVerify(0).click();
+    await receiptRow(0).getByText(/Не удалось подтвердить аутентификацию с подписью/).waitFor();
+    await p.evaluate(() => { window.receiptLoginError = "AuthRejected"; });
+    await loginVerify(0).click();
+    await receiptRow(0).getByText(/Сервер отклонил аутентификацию выбранным ключом/).waitFor();
+    await assertRecoveryEvidence(0, "login", "failed");
+    await checkResult(0).getByText(/Проверка файла не подтверждает вход добавляемым ключом/).waitFor();
+    await p.evaluate(() => { window.receiptLoginError = null; });
+    await loginVerify(0).click();
+    const confirmedLogin = await last("verify_receipt_login");
+    assert.match(confirmedLogin.requestId, /^[0-9a-f]{32}$/);
+    assert.notEqual(confirmedLogin.requestId, rejectedLogin.requestId);
+    assert.deepEqual(confirmedLogin, {
+      revision: 1, shown: checkedReceipt.shown, receiptId: checkedReceipt.receiptId,
+      requestId: confirmedLogin.requestId, privatePath:"/demo/id_candidate", fingerprint:"SHA256:candidate", useAgent:false,
+    });
+    await waitForRecoveryStatus(0, "checkMarker");
+    await waitForAccess(0, "candidate");
+    await assertRecoveryEvidence(0, "login", "candidate", 1700000200000);
+    await assertRecoveryEvidence(1, "login", "unchecked");
+    await openReceiptDetails(0, "login");
+    await loginResult(0).getByText("Вход добавляемым ключом подтверждён", {exact:true}).waitFor();
+    assert.equal(await loginResult(0).locator("time").getAttribute("datetime"), "2023-11-14T22:16:40.000Z");
+    assert.equal(await checkResult(0).getByText(/Проверка файла не подтверждает вход добавляемым ключом/).count(), 0);
+    await receiptRow(0).getByText("Результат последней проверки неясен", {exact:true}).waitFor();
+    await changeLanguage("en");
+    await loginResult(0).getByText("Sign-in confirmed with the candidate key", {exact:true}).waitFor();
+    await loginResult(0).getByText("id_candidate", {exact:true}).waitFor();
+    await changeLanguage("ru");
+    assert.equal(await about.getAttribute("open"), null);
+    assert.equal(await last("check_receipt_marker"), undefined);
+    await markerCheck(0).click();
+    const markerRequest = await last("check_receipt_marker");
+    assert.match(markerRequest.requestId, /^[0-9a-f]{32}$/);
+    assert.deepEqual(markerRequest, {
+      revision: 1, shown: checkedReceipt.shown, receiptId: checkedReceipt.receiptId, requestId: markerRequest.requestId,
+    });
+    const marker = markerResult(0);
+    await waitForRecoveryStatus(0, "incomplete");
+    await waitForAccess(0, "candidate");
+    await assertRecoveryEvidence(0, "marker", "matched", 1700000300000, 1700000098000);
+    await assertRecoveryEvidence(1, "marker", "unchecked");
+    await openReceiptDetails(0, "marker");
+    await marker.getByText("Серверный маркер совпадает с квитанцией", {exact:true}).waitFor();
+    await marker.getByText(/Одного совпадения маркера недостаточно/).waitFor();
+    await marker.getByText("В ожидании", {exact:true}).waitFor();
+    assert.deepEqual(await marker.locator("time").evaluateAll(nodes => nodes.map(node => node.dateTime)),
+      [1700000300000, 1700000098000].map(ms => new Date(ms).toISOString()));
+    await changeLanguage("en");
+    await marker.getByText("Server marker matches the receipt", {exact:true}).waitFor();
+    await marker.getByText("Pending", {exact:true}).waitFor();
+    await marker.getByText(/matching marker alone cannot confirm the outcome/).waitFor();
+    assert(await markerCheck(0, "Check marker over SSH").isEnabled());
+    await changeLanguage("ru");
+    for (const [phase, status, russian, english, nextRu, nextEn] of [
+      ["committed", "consistent", "Применено", "Applied", /сверить журнал операции с квитанцией/, /check the operation log against the receipt/],
+      ["rolled_back", "conflict", "Выполнен откат", "Rolled back", /разобраться в расхождениях/, /reconcile the evidence/],
+    ]) {
+      await p.evaluate(phase => { window.receiptMarkerResult = {phase, updated_at_ms:1700000099000}; }, phase);
+      await markerCheck(0).click();
+      await openReceiptDetails(0, "marker");
+      await marker.getByText(russian, {exact:true}).waitFor();
+      await waitForRecoveryStatus(0, status);
+      await waitForAccess(0, "candidate");
+      await recovery(0).locator('[data-source="completion"]').getByText("Не подтверждено", {exact:true}).waitFor();
+      await recoveryNext(0).filter({hasText:nextRu}).waitFor();
+      await assertRecoveryEvidence(0, "stored", "unknown", 1700000000000, 1700000090000);
+      await assertRecoveryEvidence(0, "file", "desired", 1700000100000);
+      await assertRecoveryEvidence(0, "login", "candidate", 1700000200000);
+      await changeLanguage("en");
+      await marker.getByText(english, {exact:true}).waitFor();
+      await recoveryNext(0).filter({hasText:nextEn}).waitFor();
+      await changeLanguage("ru");
+    }
+    for (const [status, russian, english] of [
+      ["missing", "Серверный маркер не найден", "Server marker missing"],
+      ["conflict", "Серверный маркер противоречит квитанции", "Server marker conflicts with the receipt"],
+      ["stale", "Временные метки серверного маркера расходятся", "Server marker has inconsistent timestamps"],
+      ["unavailable", "Серверный маркер недоступен", "Server marker unavailable"],
+    ]) {
+      // Disregard phase and update time on nonmatches even if IPC supplies them.
+      await p.evaluate(status => { window.receiptMarkerResult = {status, phase:"committed"}; }, status);
+      await markerCheck(0).click();
+      if (status === "missing") await recoveryNext(0).filter({hasText:"Маркер не найден"}).waitFor();
+      if (status === "unavailable") await recoveryNext(0).filter({hasText:"Маркер недоступен"}).waitFor();
+      await openReceiptDetails(0, "marker");
+      await marker.getByText(russian, {exact:true}).waitFor();
+      await assertRecoveryEvidence(0, "marker", status, 1700000300000);
+      await marker.getByText(/Проверьте текущий файл и вход нужным ключом. Не применяйте изменение повторно/).waitFor();
+      assert.equal(await marker.locator("time").count(), 1);
+      assert.equal(await marker.getByText("Этап по данным маркера", {exact:true}).count(), 0);
+      await changeLanguage("en");
+      await marker.getByText(english, {exact:true}).waitFor();
+      await marker.getByText(/Check the current file and verify sign-in with the intended key. Do not reapply the change/).waitFor();
+      await changeLanguage("ru");
+    }
+    await receiptRow(0).getByText("Результат последней проверки неясен", {exact:true}).waitFor();
+    await checkResult(0).getByText("Содержимое совпадает с планом", {exact:true}).waitFor();
+    await loginResult(0).getByText("Вход добавляемым ключом подтверждён", {exact:true}).waitFor();
+    assert.deepEqual(await last("check_access_receipt"), secondFileCheck);
+    assert.deepEqual(await last("verify_receipt_login"), confirmedLogin);
+    await p.evaluate(() => { window.receiptMarkerError = "MarkerUnavailable"; });
+    await markerCheck(0).click();
+    await receiptRow(0).getByText(/Не удалось сверить серверный маркер. Проверьте доверенный источник/).waitFor();
+    await assertRecoveryEvidence(0, "marker", "failed");
+    assert(!(await receiptPanel.innerText()).includes("hidden-marker-error"));
+    await p.evaluate(() => { window.receiptMarkerError = null; window.receiptMarkerResult = null; });
+    const cancelMarkerRequest = await beginDelayedReceiptMarker(0);
+    assert.notEqual(cancelMarkerRequest, markerRequest.requestId);
+    await receiptRow(0).getByText(/Сверяем маркер операции по SSH/).waitFor();
+    await assertRecoveryEvidence(0, "marker", "pending");
+    assert(await markerCheck(1).isDisabled());
+    assert(await checkReceipt(0).isDisabled());
+    assert(await loginVerify(0).isDisabled());
+    await changeLanguage("en");
+    await receiptRow(0).getByText(/Checking the operation marker over SSH/).waitFor();
+    await receiptRow(0).getByRole("button", {name:"Cancel SSH check", exact:true}).click();
+    assert.deepEqual(await last("cancel_access_receipt_check"), {requestId:cancelMarkerRequest});
+    await finishDelayedReceiptMarker();
+    await receiptRow(0).getByText(/Marker check cancelled/).waitFor();
+    await changeLanguage("ru");
+    await receiptRow(0).getByText(/Сверка маркера отменена/).waitFor();
+    await assertRecoveryEvidence(0, "marker", "cancelled");
+    await recoveryNext(0).filter({hasText:/совпадает ли серверная запись/}).waitFor();
+    await assertRecoveryEvidence(0, "login", "candidate", 1700000200000);
+    await assertRecoveryEvidence(1, "marker", "unchecked");
+    assert.equal(await marker.count(), 0);
+    assert.equal(await markerResult(1).count(), 0);
+    console.log("PASS explicit read-only receipt marker checks, result guidance in both languages and cancelled late responses");
+    await loginSelect(0).selectOption("/demo/id_review");
+    await loginResult(0).waitFor({state:"hidden"});
+    await assertRecoveryEvidence(0, "login", "unchecked");
+    await loginVerify(0).click();
+    await openReceiptDetails(0, "login");
+    await loginResult(0).getByText("Вход исходным ключом подтверждён", {exact:true}).waitFor();
+    await assertRecoveryEvidence(0, "login", "profile", 1700000350000);
+    await waitForRecoveryStatus(0, "checkCandidate");
+    await checkResult(0).getByText(/Проверка файла не подтверждает вход добавляемым ключом/).waitFor();
+    assert.equal(await p.evaluate(() => calls.filter(([cmd]) => cmd === "verify_receipt_login").length), 5);
+    await loginSelect(0).selectOption("/demo/id_candidate_locked");
+    assert.equal(await p.evaluate(() => calls.filter(([cmd, args]) => cmd === "verify_receipt_login" && args.useAgent).length), 0);
+    await loginResult(0).waitFor({state:"hidden"});
+    for (const [code, russian, english] of [
+      ["AgentUnavailable", /агент запущен, разблокирован и доступен приложению/, /agent is running, unlocked and accessible to the app/],
+      ["AgentKeyMissing", /разблокирован ли агент и добавлен ли в него этот ключ/, /the agent is unlocked and the key is loaded/],
+      ["AgentSignFailed", /одобрите только свой запрос/, /approve only the request you started/],
+    ]) {
+      await p.evaluate(code => { window.receiptLoginError = code; }, code);
+      await agentVerify(0).click();
+      await receiptRow(0).getByText(russian).waitFor();
+      await changeLanguage("en");
+      await receiptRow(0).getByText(english).waitFor();
+      await changeLanguage("ru");
+      assert.equal(await loginResult(0).count(), 0);
+      assert(!(await receiptPanel.innerText()).includes("hidden-login-error"));
+    }
+    await p.evaluate(() => { window.receiptLoginError = null; });
+    await agentVerify(0).click();
+    const agentLogin = await last("verify_receipt_login");
+    assert.match(agentLogin.requestId, /^[0-9a-f]{32}$/);
+    assert.deepEqual(agentLogin, {
+      revision: 1, shown: checkedReceipt.shown, receiptId: checkedReceipt.receiptId,
+      requestId: agentLogin.requestId, privatePath:"/demo/id_candidate_locked", fingerprint:"SHA256:candidate", useAgent:true,
+    });
+    await openReceiptDetails(0, "login");
+    await loginResult(0).getByText("Вход добавляемым ключом через SSH-агент подтверждён", {exact:true}).waitFor();
+    await assertRecoveryEvidence(0, "login", "candidate", 1700000400000);
+    await receiptRow(0).getByText("Результат последней проверки неясен", {exact:true}).waitFor();
+    await checkResult(0).getByText("Содержимое совпадает с планом", {exact:true}).waitFor();
+    await changeLanguage("en");
+    await loginResult(0).getByText("Candidate key sign-in confirmed via SSH agent", {exact:true}).waitFor();
+    await changeLanguage("ru");
+    assert.equal(await p.evaluate(() => calls.filter(([cmd]) => cmd === "verify_receipt_login").length), 9);
+    const cancelAgentRequest = await beginDelayedReceiptLogin(0, true);
+    await receiptRow(0).getByText(/с подписью через локальный агент/).waitFor();
+    await assertRecoveryEvidence(0, "login", "pending");
+    assert(await agentVerify(0).isDisabled());
+    assert(await loginSelect(0).isDisabled());
+    await receiptRow(0).getByRole("button", {name:"Отменить проверку SSH", exact:true}).click();
+    assert.deepEqual(await last("cancel_access_receipt_check"), {requestId:cancelAgentRequest});
+    await finishDelayedReceiptLogin();
+    await receiptRow(0).getByText(/Проверка через SSH-агент отменена/).waitFor();
+    await assertRecoveryEvidence(0, "login", "cancelled");
+    assert.equal(await loginResult(0).count(), 0);
+    await loginOpen(0).click();
+    await p.evaluate(() => { window.receiptCheckError = "Busy"; });
+    await checkReceipt(1).click();
+    await receiptRow(1).getByText(/Другая проверка квитанции ещё выполняется/).waitFor();
+    await assertRecoveryEvidence(1, "file", "failed");
+    assert(!(await receiptPanel.innerText()).includes("hidden-check-error"));
+    await p.evaluate(() => { window.receiptCheckError = null; });
+    const cancelRequest = await beginDelayedReceiptCheck(0);
+    assert(await checkReceipt(1).isDisabled());
+    await assertRecoveryEvidence(0, "file", "pending");
+    await receiptRow(0).getByRole("button", {name:"Отменить проверку SSH", exact:true}).click();
+    assert.deepEqual(await last("cancel_access_receipt_check"), {requestId:cancelRequest});
+    await finishDelayedReceiptCheck();
+    await receiptRow(0).getByText(/Проверка SSH отменена/).waitFor();
+    await assertRecoveryEvidence(0, "file", "cancelled");
+    await checkResult(0).waitFor({state:"hidden"});
+    assert.equal(await p.evaluate(() => calls.filter(([cmd]) => cmd === "check_access_receipt").length), 4);
+
+    await p.evaluate(() => {
+      window.receiptCheckResult = {
+        checked_at_ms: 1700000100000, file:"desired", listed:true, login:"candidate", context_changed:false,
+      };
+      window.receiptMarkerResult = {phase:"committed", updated_at_ms:1700000099000};
+    });
+    await checkReceipt(0).click();
+    await markerCheck(0).click();
+    await recoveryEvidence(0, "marker").locator("time").first().waitFor();
+    await loginOpen(0).click();
+    await loginSelect(0).selectOption("/demo/id_candidate");
+    await loginVerify(0).click();
+    await waitForRecoveryStatus(0, "consistent");
+    await openReceiptDetails(0, "file");
+    assert.equal(await checkResult(0).getByText(/Проверка файла не подтверждает вход добавляемым ключом/).count(), 0);
+
+    // A previous signed login remains visible at its original time after a fresh file read.
+    await p.evaluate(() => { window.receiptCheckResult.checked_at_ms = 1700000250000; });
+    await checkReceipt(0).click();
+    await waitForRecoveryStatus(0, "checkCandidate");
+    await recoveryNext(0).filter({hasText:/Отдельно проверьте вход добавляемым ключом/}).waitFor();
+    await waitForAccess(0, "stale");
+    await assertRecoveryEvidence(0, "file", "desired", 1700000250000);
+    await assertRecoveryEvidence(0, "login", "candidate", 1700000200000);
+    await openReceiptDetails(0, "file");
+    await checkResult(0).getByText(/Проверка файла не подтверждает вход добавляемым ключом/).waitFor();
+
+    // Cancelling another read must not revive the sign-in from before the latest file observation.
+    const staleRequest = await beginDelayedReceiptCheck(0);
+    await receiptRow(0).getByRole("button", {name:"Отменить проверку SSH", exact:true}).click();
+    assert.deepEqual(await last("cancel_access_receipt_check"), {requestId:staleRequest});
+    await finishDelayedReceiptCheck();
+    await assertRecoveryEvidence(0, "file", "cancelled");
+    await waitForAccess(0, "stale");
+
+    await markerCheck(1).click();
+    await recoveryEvidence(1, "marker").locator("time").first().waitFor();
+    await p.evaluate(() => { window.receiptCheckError = "KeyMismatch"; });
+    await checkReceipt(0).click();
+    await receiptRow(0).getByText(/Не удалось подтвердить ключ SSH профиля для этой квитанции/).waitFor();
+    await recoveryNext(0).filter({hasText:/профиль с ключом из квитанции/}).waitFor();
+    assert.equal(await loginOpen(0).getAttribute("aria-expanded"), "false");
+    await assertRecoveryEvidence(0, "file", "failed");
+    await assertRecoveryEvidence(0, "marker", "unchecked");
+    await assertRecoveryEvidence(0, "login", "unchecked");
+    await assertRecoveryEvidence(1, "marker", "matched", 1700000300000, 1700000099000);
+    await assertRecoveryEvidence(1, "file", "failed");
+    await p.evaluate(() => { window.receiptCheckError = null; });
+    await checkReceipt(0).click();
+    await assertRecoveryEvidence(0, "file", "desired", 1700000250000);
+
+    // A previous response from the server cannot make an older file check current again.
+    await p.evaluate(() => { window.receiptMarkerResult = {phase:"committed", updated_at_ms:1700000255000}; });
+    await markerCheck(0).click();
+    await recoveryNext(0).filter({hasText:/Маркер обновился после проверки файла/}).waitFor();
+    await p.evaluate(() => { window.receiptMarkerResult.updated_at_ms = 1700000099000; });
+    await markerCheck(0).click();
+    await waitForRecoveryStatus(0, "stale");
+    await recoveryNext(0).filter({hasText:/более старую запись/}).waitFor();
+    await p.evaluate(() => {
+      window.receiptMarkerResult.updated_at_ms = 1700000255000;
+      window.receiptCheckResult.checked_at_ms = 1700000260000;
+      window.allKeys = window.receiptLoginKeys;
+      window.receiptLoginKeys = window.allKeys.slice(0, 1);
+    });
+    await markerCheck(0).click();
+    await checkReceipt(0).click();
+    await waitForRecoveryStatus(0, "checkCandidate");
+    await loginOpen(0).click();
+    await recoveryNext(0).filter({hasText:/Проверьте разрешённые папки ключей/}).waitFor();
+    await loginOpen(0).click();
+
+    // Losing the binding while reading local identities discards even a late successful list.
+    await p.evaluate(() => {
+      window.receiptLoginKeys = window.allKeys;
+      window.delayReceiptKeys = true;
+      window.receiptCheckError = "Unavailable";
+    });
+    await loginOpen(0).click();
+    await p.waitForFunction(() => !!window.finishReceiptKeys);
+    await checkReceipt(0).click();
+    await recoveryNext(0).filter({hasText:/Перечитайте защищённую историю/}).waitFor();
+    await p.evaluate(() => {
+      window.receiptCheckError = null;
+      window.finishReceiptKeys();
+      window.finishReceiptKeys = null;
+      window.delayReceiptKeys = false;
+    });
+    assert.equal(await loginOpen(0).getAttribute("aria-expanded"), "false");
+    assert.equal(await loginSelect(0).count(), 0);
+    await checkReceipt(0).click();
+    await assertRecoveryEvidence(0, "file", "desired", 1700000260000);
+    await p.evaluate(() => { window.delayReceiptKeys = true; window.receiptListError = "Unavailable"; });
+    await loginOpen(0).click();
+    await p.waitForFunction(() => !!window.finishReceiptKeys);
+    const interruptedByList = await beginDelayedReceiptCheck(0);
+    await p.evaluate(() => {
+      window.finishReceiptKeys();
+      window.finishReceiptKeys = null;
+      window.delayReceiptKeys = false;
+      window.receiptListError = null;
+    });
+    await recoveryNext(0).filter({hasText:/Перечитайте защищённую историю/}).waitFor();
+    assert.deepEqual(await last("cancel_access_receipt_check"), {requestId:interruptedByList});
+    await finishDelayedReceiptCheck();
+    await assertRecoveryEvidence(0, "file", "unchecked");
+    await waitForRecoveryStatus(0, "incomplete");
+    await loginOpen(0).click();
+    const closeRequest = await beginDelayedReceiptCheck(0);
+    await receipts.click();
+    assert.deepEqual(await last("cancel_access_receipt_check"), {requestId:closeRequest});
+    const callsBeforeReceiptReopen = await p.evaluate(() => calls.length);
+    await receipts.click();
+    await receiptRow(0).waitFor();
+    await finishDelayedReceiptCheck();
+    await waitForRecoveryStatus(0, "checkFile");
+    for (const source of ["file", "marker", "login"]) await assertRecoveryEvidence(0, source, "unchecked");
+    await assertRecoveryEvidence(1, "marker", "unchecked");
+    assert.deepEqual(await p.evaluate(start => calls.slice(start).map(([cmd]) => cmd), callsBeforeReceiptReopen),
+      ["list_access_receipts"]);
+    assert.equal(await receiptPanel.locator(".access-receipt-check-result").count(), 0);
+    await p.setViewportSize({width:720, height:540});
+    await click(/^Домашний сервер/);
+    await receipts.click();
+    await receiptRow(0).waitFor();
+    await p.setViewportSize({width:360, height:540});
+    await breakdown(0).locator("summary").click();
+    // A real signed result takes more room than the initial placeholder.
+    await p.evaluate(() => {
+      window.receiptMarkerResult = {phase:"committed", updated_at_ms:1700000099000};
+      window.receiptCheckResult = {checked_at_ms:1700000100000, file:"desired", listed:true, login:"profile", context_changed:false};
+    });
+    await markerCheck(4).click();
+    await checkReceipt(4).click();
+    await loginOpen(4).click();
+    await loginSelect(4).selectOption("/demo/id_candidate");
+    await loginVerify(4).click();
+    await waitForRecoveryStatus(4, "consistent");
+    await waitForAccess(4, "candidate");
+    assert.equal(await breakdown(4).getAttribute("open"), null);
+    for (const [language, next] of [["ru", "Сравните файл authorized_keys с квитанцией по SSH."], ["en", "Compare authorized_keys with the receipt over SSH."]]) {
+      await changeLanguage(language);
+      await recoveryNext(0).filter({hasText:next}).waitFor();
+      const theme = language === "ru" ? "dark" : "light";
+      await p.emulateMedia({colorScheme:theme});
+      await p.waitForFunction(value => document.documentElement.dataset.theme === value, theme);
+      if (process.env.UX_SCREEN) await recovery(4).screenshot({path:process.env.UX_SCREEN + "/receipt-" + language + ".png"});
+      assert.deepEqual(await receiptPanel.locator(".receipt-recovery, .receipt-recovery-summary > div, .receipt-recovery-details[open] .receipt-recovery-evidence > div, .receipt-recovery-next, .access-receipt .btn:visible")
+        .evaluateAll(nodes => nodes.filter(node => node.clientWidth === 0 || node.scrollWidth > node.clientWidth + 1)
+          .map(node => node.className || node.dataset.source)), [], `Receipt recovery width in ${language}`);
+    }
+    await changeLanguage("ru");
+    await p.setViewportSize({width:720, height:540});
+    const backRequest = await beginDelayedReceiptLogin(0);
+    assert(await checkReceipt(0).isDisabled());
+    assert(await loginOpen(1).isDisabled());
+    await noOverflow();
+    await p.locator(".profile-pane .pane-top").getByRole("button", {name:"Назад", exact:true}).click();
+    assert.deepEqual(await last("cancel_access_receipt_check"), {requestId:backRequest});
+    await receipts.waitFor({state:"hidden"});
+    await click(/^Домашний сервер/);
+    assert.equal(await receipts.getAttribute("aria-expanded"), "false");
+    assert.equal(await receiptPanel.locator("li").count(), 0);
+    await p.setViewportSize({width:1200, height:800});
+    await exact("В избранное · Домашний сервер").click();
+    await receipts.click();
+    await receiptRow(0).waitFor();
+    await finishDelayedReceiptLogin();
+    await waitForRecoveryStatus(0, "checkFile");
+    await assertRecoveryEvidence(0, "login", "unchecked");
+    assert.equal(await loginResult(0).count(), 0);
+    const starredRequest = await beginDelayedReceiptMarker(0);
+    await exact("Избранное").click();
+    assert.deepEqual(await last("cancel_access_receipt_check"), {requestId:starredRequest});
+    await finishDelayedReceiptMarker();
+    await p.locator(".profile-heading").getByRole("heading", {name:"Домашний сервер", exact:true}).waitFor();
+    assert.equal(await receipts.getAttribute("aria-expanded"), "false");
+    assert.equal(await receiptPanel.locator("li").count(), 0);
+    await exact("Серверы").click();
+    await exact("Убрать из избранного · Домашний сервер").click();
+    await receipts.click();
+    await receiptRow(0).waitFor();
+    await p.evaluate(() => { window.receiptMarkerError = "HostKeyChanged"; });
+    await markerCheck(0).click();
+    const profileCard = p.locator(".profile");
+    await profileCard.getByRole("alert").filter({hasText:/Не удалось сверить ключ сервера с закреплённым/}).waitFor();
+    const profileActions = profileCard.locator(".profile-actions");
+    for (const name of ["Открыть в терминале", "Открыть в приложении", "Скопировать команду"]) {
+      assert(await profileActions.getByRole("button", {name, exact:true}).isDisabled());
+    }
+    assert.equal(await receipts.getAttribute("aria-expanded"), "false");
+    await receipts.click();
+    await receiptRow(0).waitFor();
+    assert(await checkReceipt(1).isDisabled());
+    assert(await markerCheck(1).isDisabled());
+    await p.evaluate(() => { window.receiptMarkerError = null; });
+    await p.evaluate(() => { mocks.list_profiles = structuredClone(mocks.list_profiles); });
+    await exact("Обновить список").click();
+    await receiptPanel.locator('button[aria-expanded="false"]').waitFor();
+    assert.equal(await receiptPanel.locator("li").count(), 0);
+    await receipts.click();
+    await receiptPanel.locator("li").first().waitFor();
+    await p.evaluate(() => {window.receiptError = "Unavailable";});
+    await reread.click();
+    await receiptPanel.getByRole("alert").waitFor();
+    assert.equal(await receiptPanel.getByRole("listitem").count(), 0);
+    assert(!(await receiptPanel.innerText()).includes("hidden-vault-error"));
+    await p.evaluate(() => { window.receiptError = null; window.delayReceipts = true; });
+    await reread.click();
+    await p.waitForFunction(() => !!window.finishReceipts);
+    await click(/^Рабочий VPS/);
+    await p.evaluate(() => { window.finishReceipts(); window.delayReceipts = false; });
+    assert.equal(await receipts.getAttribute("aria-expanded"), "false");
+    assert.equal(await receiptPanel.locator("li").count(), 0);
+    await receipts.click();
+    await receiptPanel.locator("li").first().waitFor();
+    assert.equal((await last("list_access_receipts")).shown.id, "p2");
+    await receiptPanel.getByText(/Выберите профиль с подтверждённым ключом хоста/).waitFor();
+    await waitForRecoveryStatus(0, "blocked");
+    for (const source of ["file", "marker", "login"]) await assertRecoveryEvidence(0, source, "blocked");
+    assert(await checkReceipt(0).isDisabled());
+    assert(await markerCheck(0).isDisabled());
+    await click(/^Домашний сервер/);
+    await receipts.click();
+    await receiptRow(0).waitFor();
+    const lockRequest = await beginDelayedReceiptLogin(0, true);
+    await p.evaluate(() => window.lockTest(true));
+    await p.getByText("Приложение заблокировано",{exact:true}).waitFor();
+    assert.deepEqual(await last("cancel_access_receipt_check"), {requestId:lockRequest});
+    await finishDelayedReceiptLogin();
+    assert.equal(await receiptPanel.locator("li").count(), 0);
+    await fill("Пароль приложения", "local sample phrase");
+    await exact("Разблокировать").click();
+    await receipts.waitFor();
+    assert.equal(await receipts.getAttribute("aria-expanded"), "false");
+    assert.equal(await p.evaluate(() => calls.filter(([cmd]) => cmd === "list_access_receipts").length), 12);
+    await receipts.click();
+    await receiptRow(0).waitFor();
+    const markerLockRequest = await beginDelayedReceiptMarker(0);
+    await p.evaluate(() => window.lockTest(true));
+    await p.getByText("Приложение заблокировано", {exact:true}).waitFor();
+    assert.deepEqual(await last("cancel_access_receipt_check"), {requestId:markerLockRequest});
+    await finishDelayedReceiptMarker();
+    assert.equal(await receiptPanel.locator("li").count(), 0);
+    await fill("Пароль приложения", "local sample phrase");
+    await exact("Разблокировать").click();
+    await receipts.waitFor();
+    assert.equal(await receipts.getAttribute("aria-expanded"), "false");
+    assert.equal(await p.evaluate(() => calls.filter(([cmd]) => cmd === "list_access_receipts").length), 13);
+    assert.equal(await last("prepare_access_preview"), undefined);
+    console.log("PASS receipt history, signed key checks, explicit SSH agent use and cancellation through navigation and lock");
+    console.log("PASS receipt recovery guidance, independent evidence and times, row isolation, and narrow layout");
+
+    await boot();
+    const previewOpen = button("Предпросмотр добавления ключа");
+    const previewDialog = p.getByRole("dialog", { name: "Предпросмотр добавления ключа" });
+    const previewButton = (name) => previewDialog.getByRole("button", { name, exact: true });
+    const preparePreview = previewButton("Показать предлагаемое изменение");
+    const newPreview = previewButton("Подготовить новый план");
+    const recheckPreview = previewButton("Перейти к подтверждению");
+    const previewKey = previewDialog.getByLabel("Пара ключей на этом устройстве");
+    const previewHost = previewDialog.getByLabel(/^Имя хоста из плана/);
+    const previewRef = (n) => ({ planId: `fixture-preview-${n}`, digest: String(n).padStart(64, "0") });
+    await click(/^Рабочий VPS/);
+    await p.locator(".profile .trust-line").filter({ hasText: "Ключ сервера сверен" }).waitFor();
+    assert.equal(await previewOpen.count(), 0);
+    assert.equal(await button("Установить свой ключ").count(), 1);
+    await p.evaluate(() => {
+      const base = mocks.inventory_keys[0];
+      mocks.inventory_keys.push(
+        { ...base, path: "/demo/id_preview", public_part: "/demo/id_preview.pub", fingerprint: "SHA256:fixture-alternate" },
+        { ...base, path: "/demo/id_invalid", link_status: "InvalidPair" },
+      );
+    });
+    await click(/^Домашний сервер/);
+    await previewOpen.click();
+    await previewDialog.getByText(/отправляет на сервер выбранный открытый ключ без комментария и запускает Python 3 без sudo/).waitFor();
+    assert.equal(await last("prepare_access_preview"), undefined);
+    assert(await preparePreview.isDisabled());
+    await previewKey.selectOption("/demo/id_preview");
+    assert.equal(await previewKey.locator('option[value="/demo/id_invalid"]').count(), 0);
+    await preparePreview.click();
+    await previewDialog.getByText("~/.ssh/authorized_keys", { exact: true }).waitFor();
+    const shownHome = await p.evaluate(() => mocks.list_profiles.find((entry) => entry.alias === "home"));
+    assert.deepEqual(await last("prepare_access_preview"), {
+      shown: shownHome,
+      privatePath: "/demo/id_preview",
+      keyFingerprint: "SHA256:fixture-alternate",
+      revision: 0,
+    });
+    assert.equal(await last("recheck_access_preview"), undefined);
+    assert.equal(await last("list_preview_backups"), undefined);
+    assert.equal(await last("verify_preview_backup"), undefined);
+    const backupStatus = p.locator(".access-preview-backup-status");
+    const backupOptions = p.locator(".access-preview-backup-options");
+    const backupSelect = p.locator(".access-preview-backup-select");
+    const backupVerify = p.locator(".access-preview-backup-verify");
+    await backupStatus.waitFor();
+    const unverified = await backupStatus.innerText();
+    assert.equal(unverified, "Резервный вход не проверен");
+    await backupOptions.click();
+    await p.locator(".access-preview-backup-feedback").waitFor();
+    assert.deepEqual(await last("list_preview_backups"), { ...previewRef(1), revision: 0 });
+    assert.equal(await last("verify_preview_backup"), undefined);
+    assert.equal(await backupStatus.innerText(), unverified);
+    assert(await previewDialog.getByText("SHA256:fixture-alternate", { exact: true }).isVisible());
+    await previewDialog.getByText(/итоговому подтверждению в системном диалоге.*перепроверку по SSH в режиме чтения/).waitFor();
+    assert.equal(await previewDialog.getByRole("button", { name: /Применить|Установить/ }).count(), 0);
+    const previewScript = previewDialog.getByText("fixture read-only authorized_keys script", { exact: true });
+    assert.equal(await previewScript.isVisible(), false);
+    await previewDialog.getByText("Версии файла и скрипт проверки", { exact: true }).click();
+    assert(await previewScript.isVisible());
+    await p.setViewportSize({ width: 430, height: 480 });
+    await p.emulateMedia({ colorScheme: "dark" });
+    await p.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+    assert(await previewDialog.evaluate(dialog => dialog.scrollWidth <= dialog.clientWidth + 1));
+    await previewHost.fill("home.example ");
+    assert(await recheckPreview.isDisabled());
+    await previewHost.press("Enter");
+    assert.equal(await last("recheck_access_preview"), undefined);
+    await p.evaluate(() => { window.previewConflict = true; });
+    await previewHost.fill("home.example");
+    await recheckPreview.click();
+    assert.deepEqual(await last("recheck_access_preview"), {
+      ...previewRef(1), host: "home.example", revision: 0, language: "ru", backupRequestId: null,
+    });
+    await previewDialog.getByRole("alert").filter({ hasText: "План больше не соответствует" }).waitFor();
+    const previewResult = previewDialog.locator(".access-preview-result");
+    const previewDetails = previewDialog.getByText("Версии файла и скрипт проверки", { exact: true });
+    const versions = previewDialog.locator(".access-preview-versions");
+    assert.equal(await p.evaluate(() => document.activeElement?.id), "access-preview-result-title");
+    assert.equal(await previewScript.isVisible(), false);
+    assert.equal(await versions.isVisible(), false);
+    assert(await previewResult.getByText(/по текущему состоянию/).isVisible());
+    assert(await previewResult.getByText("Адрес источника подключения", { exact: true }).isVisible());
+    assert(await previewResult.getByText("Содержимое файла", { exact: true }).isVisible());
+    assert(await previewResult.getByText("Для этой перепроверки нет данных о резервном входе.").isVisible());
+    assert.equal(await previewResult.locator("time").count(), 0);
+    await p.setViewportSize({ width: 340, height: 480 });
+    assert(await previewDialog.evaluate(dialog => dialog.scrollWidth <= dialog.clientWidth + 1));
+    await previewDetails.click();
+    assert(await previewScript.isVisible());
+    assert.deepEqual(await versions.locator("dt").allTextContents(), ["Было", "Сейчас", "Предлагалось"]);
+    assert.deepEqual(await versions.locator("dd").allTextContents(), ["a".repeat(64), "Файла нет", "c".repeat(64)]);
+    assert(await previewDialog.evaluate(dialog => dialog.scrollWidth <= dialog.clientWidth + 1));
+    assert.equal(await recheckPreview.count(), 0);
+    await newPreview.click();
+    await previewHost.waitFor();
+    assert.equal(await previewHost.inputValue(), "");
+    assert(await recheckPreview.isDisabled());
+    await previewKey.selectOption("/demo/id_review");
+    assert.deepEqual(await last("cancel_access_preview"), previewRef(2));
+    await preparePreview.click();
+    await previewHost.waitFor();
+    await escape();
+    await previewDialog.waitFor({ state: "hidden" });
+    assert.deepEqual(await last("cancel_access_preview"), previewRef(3));
+
+    await p.setViewportSize({ width: 1200, height: 800 });
+    await p.emulateMedia({ colorScheme: "light" });
+    const openReview = async () => {
+      await previewOpen.click();
+      await previewKey.selectOption("/demo/id_review");
+      await preparePreview.click();
+      await previewHost.waitFor();
+    };
+    await openReview();
+    await previewButton("Отмена").click();
+    assert.deepEqual(await last("cancel_access_preview"), previewRef(4));
+    await p.evaluate(() => { window.holdPreview = true; });
+    await previewOpen.click();
+    await previewKey.selectOption("/demo/id_review");
+    await preparePreview.click();
+    await p.waitForFunction(() => !!window.releasePreview);
+    await previewDialog.getByRole("status").filter({ hasText: "Закрытие окна отбросит результат. SSH-подключение может завершиться позже." }).waitFor();
+    await previewButton("Закрыть").click();
+    await previewDialog.waitFor({ state: "hidden" });
+    await p.evaluate(() => { window.holdPreview = false; window.releasePreview(); });
+    await p.waitForFunction(() => calls.some(([cmd, args]) => cmd === "cancel_access_preview" && args.planId === "fixture-preview-5"));
+    assert.deepEqual(await last("cancel_access_preview"), previewRef(5));
+    await p.evaluate(() => { window.previewConflict = false; });
+    await openReview();
+    await previewHost.fill("home.example");
+    await recheckPreview.click();
+    await previewDialog.getByRole("status").filter({ hasText: "совпадают с исходным снимком" }).waitFor();
+    assert.equal(await recheckPreview.count(), 0);
+    await newPreview.click();
+    await previewHost.waitFor();
+    await p.evaluate(() => { window.previewRecheckError = { code: "PlanStale", message: "fixture expired" }; });
+    await previewHost.fill("home.example");
+    await recheckPreview.click();
+    await previewDialog.getByRole("alert").filter({ hasText: "Этот план больше недоступен" }).waitFor();
+    assert.equal(await recheckPreview.count(), 0);
+    assert.deepEqual(await last("cancel_access_preview"), previewRef(7));
+    await p.evaluate(() => { window.previewAlreadyPresent = true; });
+    await newPreview.click();
+    await previewDialog.getByText("Этот ключ уже есть в файле. Изменения не предлагаются.").waitFor();
+    assert.equal(await backupStatus.count(), 0);
+    assert.equal(await previewHost.count(), 0);
+    assert.equal(await recheckPreview.count(), 0);
+    await escape();
+    assert.deepEqual(await last("cancel_access_preview"), previewRef(7));
+
+    await p.evaluate(() => {
+      window.previewAlreadyPresent = false;
+      window.previewTtlMs = 250;
+    });
+    await previewOpen.click();
+    await previewKey.selectOption("/demo/id_review");
+    await preparePreview.click();
+    await previewDialog.getByRole("alert").filter({ hasText: "Срок проверки истёк" }).waitFor();
+    assert.equal(await previewHost.count(), 0);
+    assert.equal(await recheckPreview.count(), 0);
+    assert(await newPreview.isEnabled());
+    assert.deepEqual(await last("cancel_access_preview"), previewRef(8));
+    await p.evaluate(() => { delete window.previewTtlMs; });
+    await newPreview.click();
+    await previewHost.waitFor();
+    assert.equal(await previewHost.inputValue(), "");
+    await escape();
+    assert.deepEqual(await last("cancel_access_preview"), previewRef(9));
+
+    await p.evaluate(() => { window.previewRecheckError = null; window.holdPreviewReview = true; });
+    const startNativeReview = async () => {
+      await p.evaluate(() => { window.finishPreviewReview = undefined; });
+      await previewHost.fill("home.example");
+      await recheckPreview.click();
+      await p.waitForFunction(() => !!window.finishPreviewReview);
+    };
+    const countPreviewReads = () => p.evaluate(() => window.previewReads);
+    const readsBeforeCancellation = await countPreviewReads();
+    await openReview();
+    await startNativeReview();
+    await previewDialog.getByRole("status").filter({ hasText: "Ожидаем подтверждения" }).waitFor();
+    assert(await recheckPreview.isDisabled());
+    await p.evaluate(() => window.finishPreviewReview(false));
+    await previewDialog.getByRole("status").filter({ hasText: "Подтверждение отменено" }).waitFor();
+    assert.equal(await previewHost.count(), 0);
+    assert.equal(await recheckPreview.count(), 0);
+    assert.equal(await countPreviewReads(), readsBeforeCancellation);
+    await newPreview.click();
+    await previewHost.waitFor();
+    assert.equal(await previewHost.inputValue(), "");
+    await startNativeReview();
+    await previewButton("Отмена").click();
+    await previewDialog.waitFor({ state: "hidden" });
+    assert.deepEqual(await last("cancel_access_preview"), previewRef(11));
+    await p.evaluate(() => window.finishPreviewReview(true));
+    assert.equal(await countPreviewReads(), readsBeforeCancellation);
+
+    await p.evaluate(() => { window.holdPreviewReview = false; window.holdPreviewRead = true; });
+    await openReview();
+    await previewHost.fill("home.example");
+    await recheckPreview.click();
+    await p.waitForFunction(() => !!window.finishPreviewRead);
+    await p.evaluate(() => {
+      const currentTime = Date.now;
+      Date.now = () => currentTime() + 700000;
+      try { window.dispatchEvent(new Event("focus")); }
+      finally { Date.now = currentTime; }
+    });
+    const expiredPreview = previewDialog.getByRole("alert").filter({ hasText: "Срок проверки истёк" });
+    await expiredPreview.waitFor();
+    assert.deepEqual(await last("cancel_access_preview"), previewRef(12));
+    await p.evaluate(() => { window.holdPreviewRead = false; window.finishPreviewRead(); });
+    assert.equal(await previewDialog.getByText(/совпадают с исходным снимком/).count(), 0);
+    assert(await expiredPreview.isVisible());
+    await newPreview.click();
+    await previewHost.waitFor();
+    await p.evaluate(() => { window.holdPreviewReview = true; });
+    await startNativeReview();
+    await p.evaluate(() => window.lockTest(true));
+    await p.getByText("Приложение заблокировано", { exact: true }).waitFor();
+    await previewDialog.waitFor({ state: "hidden" });
+    await p.waitForFunction(() => calls.some(([cmd, args]) => cmd === "cancel_access_preview" && args.planId === "fixture-preview-13"));
+    await p.evaluate(() => { window.holdPreviewReview = false; window.finishPreviewReview(true); });
+    assert.equal(await countPreviewReads(), readsBeforeCancellation + 1);
+    await fill("Пароль приложения", "local sample phrase");
+    await exact("Разблокировать").click();
+    await previewOpen.waitFor();
+    assert.equal(await previewDialog.count(), 0);
+
+    const backupProfile = {
+      ...shownHome, id: "p3", name: "Резерв", alias: "fallback",
+      user: "rescue", identity_path: "/demo/id_fallback",
+    };
+    const backupFingerprint = "SHA256:" + "B".repeat(43);
+    const protectedProfile = {
+      ...backupProfile, id: "p4", alias: "fallback-agent", user: "backup", identity_path: "/demo/id_fallback_locked",
+    };
+    const protectedFingerprint = "SHA256:" + "C".repeat(43);
+    await p.evaluate(choices => { window.backupChoices = choices; }, [
+      { profile: backupProfile, fingerprint: backupFingerprint, encrypted: false },
+      { profile: protectedProfile, fingerprint: protectedFingerprint, encrypted: true },
+    ]);
+    const agentBackup = p.locator(".access-preview-backup-agent-verify");
+    const backupMethod = p.locator(".access-preview-backup-method");
+    const selectAgentBackup = async () => {
+      const previousAttempt = await last("verify_preview_backup");
+      await backupSelect.selectOption(protectedProfile.id);
+      const target = await p.locator(".access-preview-backup-target").innerText();
+      assert(target.includes("backup@home.example"));
+      assert(target.includes(protectedProfile.alias));
+      assert(target.includes(protectedFingerprint));
+      assert.equal(await backupVerify.count(), 1);
+      assert(await agentBackup.isEnabled());
+      assert.deepEqual(await last("verify_preview_backup"), previousAttempt);
+    };
+    const chooseBackup = async () => {
+      await backupOptions.click();
+      assert.equal(await backupSelect.inputValue(), "");
+      await backupSelect.selectOption(backupProfile.id);
+      const target = await p.locator(".access-preview-backup-target").innerText();
+      assert(target.includes("rescue@home.example"));
+      assert(target.includes(backupFingerprint));
+      assert.equal(await agentBackup.count(), 0);
+    };
+    await changeLanguage("en");
+    await button("Preview adding your key").click();
+    const unlockedEnglishPreview = p.getByRole("dialog", { name: "Preview adding your key" });
+    await unlockedEnglishPreview.getByLabel("Key pair on this device").selectOption("/demo/id_review");
+    await unlockedEnglishPreview.getByRole("button", { name: "Show proposed change", exact: true }).click();
+    await unlockedEnglishPreview.getByText(/final review dialog.*read-only recheck over SSH/).waitFor();
+    await chooseBackup();
+    assert.equal(await last("verify_preview_backup"), undefined);
+    const rejectedSignIn = { code: "AuthRejected", message: "SSH-сервер отклонил вход с выбранным ключом." };
+    await p.evaluate(error => { window.backupError = error; }, rejectedSignIn);
+    await backupVerify.click();
+    await unlockedEnglishPreview.getByRole("alert").filter({hasText: "The SSH server rejected sign-in with the selected key."}).waitFor();
+    assert.equal(await backupStatus.innerText(), "Backup sign-in unverified");
+    assert.equal((await last("verify_preview_backup")).useAgent, false);
+    await selectAgentBackup();
+    assert.equal(await backupMethod.innerText(), "SSH agent");
+    assert.equal(await agentBackup.innerText(), "Check sign-in via SSH agent");
+    const failBackupAgent = async (code, expected) => {
+      await p.evaluate(code => { window.backupError = { code, message: "private-agent-details" }; }, code);
+      await agentBackup.click();
+      const feedback = p.locator(".access-preview-backup-feedback[role=alert]");
+      await feedback.filter({hasText: expected}).waitFor();
+      assert(!(await feedback.innerText()).includes("private-agent-details"));
+      assert.equal((await last("verify_preview_backup")).useAgent, true);
+    };
+    await failBackupAgent("AgentUnavailable", /agent is running/i);
+    await failBackupAgent("AgentKeyMissing", /key is loaded/i);
+    await failBackupAgent("AgentSignFailed", /valid signature/i);
+    assert.equal(await backupStatus.innerText(), "Backup sign-in unverified");
+    const historicalBackupTime = 1700000000000;
+    await p.evaluate(timestamp => {
+      window.backupError = null;
+      window.previewBackupCheckedAt = timestamp;
+    }, historicalBackupTime);
+    await agentBackup.click();
+    await backupStatus.filter({hasText: "Backup sign-in verified via SSH agent"}).waitFor();
+    const englishBackup = await last("verify_preview_backup");
+    assert.match(englishBackup.requestId, /^[0-9a-f]{32}$/);
+    assert.deepEqual(englishBackup, {
+      ...previewRef(14), revision: 2, requestId: englishBackup.requestId,
+      shown: protectedProfile, fingerprint: protectedFingerprint, useAgent: true,
+    });
+    const agentAttempts = () => p.evaluate(() =>
+      calls.filter(([cmd, args]) => cmd === "verify_preview_backup" && args.useAgent).map(([,args]) => args.requestId));
+    assert.equal(new Set(await agentAttempts()).size, 4);
+    assert.equal(await p.evaluate(() => calls.filter(([cmd]) => cmd === "verify_preview_backup").length), 5);
+    await p.evaluate(error => { window.backupError = error; }, rejectedSignIn);
+    assert.equal((await last("prepare_access_preview")).revision, 2);
+    await unlockedEnglishPreview.getByLabel(/^Host from the plan/).fill("home.example");
+    await unlockedEnglishPreview.getByRole("button", { name: "Open final review", exact: true }).click();
+    assert.deepEqual(await last("recheck_access_preview"), {
+      ...previewRef(14), host: "home.example", revision: 2, language: "en", backupRequestId: englishBackup.requestId,
+    });
+    await unlockedEnglishPreview.getByRole("status").filter({ hasText: "match the original snapshot" }).waitFor();
+    const englishSummary = unlockedEnglishPreview.getByRole("region", { name: "The plan still matches the server" });
+    assert(await englishSummary.getByText("Previous successful backup sign-in").isVisible());
+    assert.equal(await englishSummary.locator("time").getAttribute("datetime"), new Date(historicalBackupTime).toISOString());
+    assert(await englishSummary.getByText(/rollback remain unverified/).isVisible());
+    assert(await englishSummary.getByText("Prepare a new plan if you need to check again.").isVisible());
+    assert.equal(await p.evaluate(() => calls.filter(([cmd]) => cmd === "verify_preview_backup").length), 5);
+    await unlockedEnglishPreview.getByRole("button", { name: "Prepare a new plan", exact: true }).click();
+    await unlockedEnglishPreview.getByLabel(/^Host from the plan/).fill("home.example");
+    await p.evaluate(() => {
+      window.previewRecheckError = { code: "Unsupported", message: "Не удалось открыть системное окно подтверждения проверки." };
+    });
+    await unlockedEnglishPreview.getByRole("button", { name: "Open final review", exact: true }).click();
+    await unlockedEnglishPreview.getByRole("alert").filter({hasText: "Could not open the system review dialog"}).waitFor();
+    assert(await unlockedEnglishPreview.getByRole("heading", { name: "Recheck result unavailable" }).isVisible());
+    assert.equal(await unlockedEnglishPreview.locator(".access-preview-result time").count(), 0);
+    assert.equal((await last("recheck_access_preview")).backupRequestId, null);
+    assert.equal(await unlockedEnglishPreview.getByLabel(/^Host from the plan/).count(), 0);
+    await escape();
+    await changeLanguage("ru");
+    await previewOpen.waitFor();
+
+    await openReview();
+    await chooseBackup();
+    assert.deepEqual(await last("list_preview_backups"), { ...previewRef(16), revision: 2 });
+    assert.deepEqual(await last("verify_preview_backup"), englishBackup);
+    assert.equal(await backupMethod.innerText(), "Ключ OpenSSH напрямую");
+    await backupVerify.click();
+    await previewDialog.getByRole("alert").filter({hasText: rejectedSignIn.message}).waitFor();
+    const refusedBackup = await last("verify_preview_backup");
+    assert.match(refusedBackup.requestId, /^[0-9a-f]{32}$/);
+    assert.deepEqual(refusedBackup, {
+      ...previewRef(16), revision: 2, requestId: refusedBackup.requestId,
+      shown: backupProfile, fingerprint: backupFingerprint, useAgent: false,
+    });
+    assert.equal(await backupStatus.innerText(), unverified);
+    await p.evaluate(() => { window.backupError = null; });
+    await backupVerify.click();
+    await backupStatus.filter({ hasText: /подтверждён/i }).waitFor();
+    assert.notEqual((await last("verify_preview_backup")).requestId, refusedBackup.requestId);
+    await p.setViewportSize({ width: 430, height: 480 });
+    assert(await previewDialog.evaluate(dialog => dialog.scrollWidth <= dialog.clientWidth + 1));
+    await p.setViewportSize({ width: 1200, height: 800 });
+    if (process.env.UX_SCREEN) await p.locator(".access-preview-backup").screenshot({path: process.env.UX_SCREEN + "/backup.png"});
+    await selectAgentBackup();
+    assert.equal(await backupStatus.innerText(), unverified);
+    assert.equal(await backupMethod.innerText(), "SSH-агент");
+    assert.equal(await agentBackup.innerText(), "Проверить вход через SSH-агент");
+    await failBackupAgent("AgentKeyMissing", /добавлен ли в него этот ключ/);
+    await p.evaluate(() => { window.backupError = null; });
+    await agentBackup.click();
+    await backupStatus.filter({hasText: "Резервный вход подтверждён через SSH-агент"}).waitFor();
+    if (process.env.UX_SCREEN) await p.locator(".access-preview-backup").screenshot({path: process.env.UX_SCREEN + "/agent.png"});
+    await p.setViewportSize({ width: 430, height: 480 });
+    assert(await previewDialog.evaluate(dialog => dialog.scrollWidth <= dialog.clientWidth + 1));
+    await p.setViewportSize({ width: 1200, height: 800 });
+    await backupSelect.selectOption("");
+    assert.equal(await backupStatus.innerText(), unverified);
+    assert.equal(await backupVerify.count(), 0);
+    await escape();
+
+    await openReview();
+    assert.equal(await backupStatus.innerText(), unverified);
+    await chooseBackup();
+    await previewHost.fill("home.example");
+    await p.evaluate(() => { window.holdBackup = true; });
+    await backupVerify.click();
+    await p.waitForFunction(() => !!window.finishBackup);
+    assert(await recheckPreview.isDisabled());
+    const pendingBackup = await last("verify_preview_backup");
+    await p.locator(".access-preview-backup-cancel").click();
+    assert.deepEqual(await last("cancel_preview_backup"), { requestId: pendingBackup.requestId });
+    await p.evaluate(() => { window.finishBackup(); delete window.finishBackup; });
+    await backupVerify.waitFor();
+    assert.equal(await backupStatus.innerText(), unverified);
+    await selectAgentBackup();
+    await agentBackup.click();
+    await p.waitForFunction(() => !!window.finishBackup);
+    const cancelledSigning = await last("verify_preview_backup");
+    await p.locator(".access-preview-backup-cancel").click();
+    assert.deepEqual(await last("cancel_preview_backup"), { requestId: cancelledSigning.requestId });
+    await p.evaluate(() => { window.finishBackup(); delete window.finishBackup; });
+    await previewDialog.getByRole("status").filter({hasText: "Проверка резервного входа через SSH-агент отменена. Закройте оставшийся запрос подтверждения от агента."}).waitFor();
+    assert.equal(await backupStatus.innerText(), unverified);
+    await agentBackup.click();
+    await p.waitForFunction(() => !!window.finishBackup);
+    const signing = await last("verify_preview_backup");
+    assert.notEqual(signing.requestId, cancelledSigning.requestId);
+    assert.equal(signing.useAgent, true);
+    assert(await recheckPreview.isDisabled());
+    await backupSelect.selectOption(backupProfile.id);
+    assert.deepEqual(await last("cancel_preview_backup"), { requestId: signing.requestId });
+    await p.evaluate(() => { window.finishBackup(); delete window.finishBackup; });
+    assert.equal(await backupStatus.innerText(), unverified);
+    assert.equal(await agentBackup.count(), 0);
+    await backupVerify.click();
+    await p.waitForFunction(() => !!window.finishBackup);
+    const oldBackup = await last("verify_preview_backup");
+    assert.equal(oldBackup.useAgent, false);
+    assert.notEqual(oldBackup.requestId, pendingBackup.requestId);
+    await escape();
+    await previewDialog.waitFor({state:"hidden"});
+    assert.deepEqual(await last("cancel_preview_backup"), { requestId: oldBackup.requestId });
+    await openReview();
+    await p.evaluate(() => { window.finishBackup(); delete window.finishBackup; });
+    assert.equal(await backupStatus.innerText(), unverified);
+    await chooseBackup();
+    await backupVerify.click();
+    await p.waitForFunction(() => !!window.finishBackup);
+    const expiringBackup = await last("verify_preview_backup");
+    await p.evaluate(() => {
+      const currentTime = Date.now;
+      Date.now = () => currentTime() + 700000;
+      try { window.dispatchEvent(new Event("focus")); }
+      finally { Date.now = currentTime; }
+    });
+    await expiredPreview.waitFor();
+    assert.deepEqual(await last("cancel_preview_backup"), { requestId: expiringBackup.requestId });
+    await p.evaluate(() => { window.finishBackup(); delete window.finishBackup; });
+    assert.equal(await backupStatus.count(), 0);
+    await escape();
+
+    await openReview();
+    await chooseBackup();
+    await selectAgentBackup();
+    await agentBackup.click();
+    await p.waitForFunction(() => !!window.finishBackup);
+    const lockedBackup = await last("verify_preview_backup");
+    assert.equal(lockedBackup.useAgent, true);
+    await p.evaluate(() => window.lockTest(true));
+    await previewDialog.waitFor({state:"hidden"});
+    assert.deepEqual(await last("cancel_preview_backup"), { requestId: lockedBackup.requestId });
+    await p.evaluate(() => { window.holdBackup = false; window.finishBackup(); });
+    await fill("Пароль приложения", "local sample phrase");
+    await exact("Разблокировать").click();
+    await previewOpen.waitFor();
+    assert.equal(await backupStatus.count(), 0);
+    console.log("PASS backup profile selection, explicit SSH, refusal, success, cancellation and late response isolation");
+    console.log("PASS explicit backup SSH agent, missing identity, signing failure, no fallback, selection change and lock");
+
+    assert.equal(await p.evaluate(() => calls.filter(([cmd]) => cmd === "recheck_access_preview").length), 9);
+    // Rust owns the evidence. The renderer may only identify the current
+    // successful attempt, and must not cancel it on the way into the sheet.
+    await p.evaluate(() => {
+      window.previewRecheckError = null;
+      window.holdPreviewReview = true;
+      delete window.finishBackup;
+    });
+    const requestCancelled = id => p.evaluate(id =>
+      calls.some(([cmd, args]) => cmd === "cancel_preview_backup" && args.requestId === id), id);
+    const backupAttemptCount = () => p.evaluate(() => calls.filter(([cmd]) => cmd === "verify_preview_backup").length);
+    const declineBackupReview = async (attempt, expectedId) => {
+      const before = await backupAttemptCount();
+      const reads = await countPreviewReads();
+      await startNativeReview();
+      assert.deepEqual(await last("recheck_access_preview"), {
+        planId: attempt.planId, digest: attempt.digest, host: "home.example",
+        revision: attempt.revision, language: "ru", backupRequestId: expectedId,
+      });
+      if (expectedId) assert.equal(await requestCancelled(expectedId), false);
+      await p.evaluate(() => window.finishPreviewReview(false));
+      await previewDialog.getByRole("status").filter({hasText:"Подтверждение отменено"}).waitFor();
+      assert.equal(await backupAttemptCount(), before);
+      assert.equal(await countPreviewReads(), reads);
+      await escape();
+    };
+    for (const scenario of ["direct", "agent", "switch", "reload", "failedRetry", "cancelledRetry", "close"]) {
+      await openReview();
+      await chooseBackup();
+      if (scenario === "agent") await selectAgentBackup();
+      await backupVerify.click();
+      await backupStatus.filter({hasText:"Резервный вход подтверждён"}).waitFor();
+      const successful = await last("verify_preview_backup");
+      if (scenario === "close") {
+        const reads = await countPreviewReads();
+        await startNativeReview();
+        assert.equal((await last("recheck_access_preview")).backupRequestId, successful.requestId);
+        await previewButton("Отмена").click();
+        await previewDialog.waitFor({ state: "hidden" });
+        assert(await requestCancelled(successful.requestId));
+        await p.evaluate(() => window.finishPreviewReview(true));
+        assert.equal(await countPreviewReads(), reads);
+        continue;
+      }
+      if (scenario === "direct" || scenario === "agent") {
+        assert.equal(successful.useAgent, scenario === "agent");
+        await declineBackupReview(successful, successful.requestId);
+        continue;
+      }
+      if (scenario === "switch") {
+        await selectAgentBackup();
+        await backupSelect.selectOption(backupProfile.id);
+      } else if (scenario === "reload") {
+        await chooseBackup();
+      } else if (scenario === "failedRetry") {
+        await p.evaluate(error => { window.backupError = error; }, rejectedSignIn);
+        await backupVerify.click();
+        await previewDialog.getByRole("alert").filter({hasText:rejectedSignIn.message}).waitFor();
+        await p.evaluate(() => { window.backupError = null; });
+      } else {
+        await p.evaluate(() => { window.holdBackup = true; });
+        await backupVerify.click();
+        await p.waitForFunction(() => !!window.finishBackup);
+        await p.locator(".access-preview-backup-cancel").click();
+        await p.evaluate(() => { window.holdBackup = false; window.finishBackup(); });
+        await previewDialog.getByRole("status").filter({hasText:"Проверка резервного входа отменена."}).waitFor();
+      }
+      assert(await requestCancelled(successful.requestId));
+      assert.equal(await backupStatus.innerText(), unverified);
+      await declineBackupReview(successful, null);
+    }
+    console.log("PASS native review carries only the current backup request ID, discards changed, refreshed, failed and cancelled selections");
+
+    await p.evaluate(() => { window.holdPreviewReview = false; window.previewConflict = true; });
+    await openReview();
+    await chooseBackup();
+    await backupVerify.click();
+    await backupStatus.filter({hasText: "Резервный вход подтверждён"}).waitFor();
+    await previewHost.fill("home.example");
+    await recheckPreview.click();
+    await previewResult.getByRole("heading", { name: "План больше не соответствует состоянию сервера" }).waitFor();
+    assert(await previewResult.getByText("Предыдущий успешный резервный вход").isVisible());
+    assert.equal(await previewResult.locator("time").getAttribute("datetime"), new Date(historicalBackupTime).toISOString());
+    assert(await previewResult.getByText(/откат остаются непроверенными/).isVisible());
+
+    await newPreview.click();
+    await previewHost.waitFor();
+    assert.equal(await previewResult.count(), 0);
+    await chooseBackup();
+    await backupVerify.click();
+    await backupStatus.filter({hasText: "Резервный вход подтверждён"}).waitFor();
+    await p.evaluate(error => { window.previewConflict = false; window.previewReadError = error; }, rejectedSignIn);
+    const readsBeforeFailure = await countPreviewReads();
+    const backupsBeforeFailure = await backupAttemptCount();
+    await previewHost.fill("home.example");
+    await recheckPreview.click();
+    await previewResult.getByRole("alert").filter({hasText: rejectedSignIn.message}).waitFor();
+    assert(await previewResult.getByRole("heading", { name: "Результат перепроверки недоступен" }).isVisible());
+    assert(await previewResult.getByText(/Текущее состояние файла и контекста SSH неизвестно/).isVisible());
+    assert.equal(await previewResult.locator("time").count(), 0);
+    assert.equal(await versions.isVisible(), false);
+    assert.equal(await recheckPreview.count(), 0);
+    assert(await newPreview.isEnabled());
+    assert.equal(await countPreviewReads(), readsBeforeFailure + 1);
+    assert.equal(await backupAttemptCount(), backupsBeforeFailure);
+
+    await p.evaluate(() => { window.previewReadError = null; });
+    await newPreview.click();
+    await previewHost.fill("home.example");
+    await recheckPreview.click();
+    await previewResult.getByRole("status").filter({hasText: "совпадают с исходным снимком"}).waitFor();
+    assert.equal(await previewResult.locator("time").count(), 0);
+    assert.equal((await last("recheck_access_preview")).backupRequestId, null);
+    await escape();
+    console.log("PASS read-only recheck summary, historical backup evidence, collapsed details, failure and fresh-plan isolation");
+
+    for (const command of ["plan_install_own_key", "apply_install_own_key", "verify_profile_login", "apply_profile_change", "read_public_key"]) {
+      assert.equal(await last(command), undefined);
+    }
+    console.log("PASS read-only key preview, native review in both languages, conflict, cancellation, lock, expiry, and narrow dark layout");
+
     await boot();
     await click(/В избранное · Домашний/);
     await click("Метка");
@@ -757,6 +2360,7 @@ const fs = require("fs");
     await p.getByText(/Доверие к серверу не/).waitFor();
     assert(await button("Открыть в терминале").isDisabled());
     assert.equal(await button("Установить свой ключ").count(), 0);
+    assert.equal(await previewOpen.count(), 0);
     assert(await exact("Проверить безопасность").isDisabled());
     assert.equal(await last("last_access_audit"), undefined);
     assert.equal(await last("audit_access"), undefined);
@@ -895,6 +2499,7 @@ const fs = require("fs");
     const verified = await last("plan_profile_change");
     assert.deepEqual(verified.source, { alias: "prod", file: "/demo/.ssh/servers.conf", revision: "v1" });
     assert.equal(verified.verifyIdentity, "SHA256:other");
+    assert.equal(verified.hostKeyType, "ssh-rsa");
     await p.getByText(/Запись Host уже есть/).waitFor();
     await p.getByText("/demo/.ssh/servers.conf").waitFor();
     assert.equal(await p.locator(".wizard pre").count(), 0);
@@ -4798,6 +6403,45 @@ const fs = require("fs");
     await p.getByText("Код SSH 255", {exact:false}).waitFor();
     await p.getByText("Проверка безопасности", {exact:true}).waitFor();
     await p.getByText("Проверка с запросом sudo", {exact:true}).waitFor();
+    await p.getByText("Предпросмотр изменения доступа", {exact:true}).waitFor();
+    await p.getByText("Проверка состояния по квитанции", {exact:true}).waitFor();
+    const connectionHistoryRows = (name) => p.getByRole("row").filter({has:p.getByRole("cell", {name, exact:true})});
+    const markerHistoryRu = connectionHistoryRows("Сверка маркера по квитанции");
+    await connectionHistoryRows("Проверка резервного входа").getByText("Вход подтверждён", {exact:true}).waitFor();
+    await connectionHistoryRows("Проверка резервного входа").getByText("Нужна дополнительная аутентификация", {exact:true}).waitFor();
+    const agentBackupRu = connectionHistoryRows("Проверка резервного входа через SSH-агент");
+    await agentBackupRu.getByText("Вход через SSH-агент подтверждён", {exact:true}).waitFor();
+    await agentBackupRu.getByText("Агент не показал выбранный ключ", {exact:true}).waitFor();
+    await agentBackupRu.getByText("Нужна дополнительная аутентификация", {exact:true}).waitFor();
+    await markerHistoryRu.getByText("Запрос маркера завершён", {exact:true}).waitFor();
+    await markerHistoryRu.getByText("Сверка маркера не завершена", {exact:true}).waitFor();
+    await changeLanguage("en");
+    const markerHistoryEn = connectionHistoryRows("Receipt marker check");
+    await connectionHistoryRows("Backup sign-in check").getByText("Sign-in confirmed", {exact:true}).waitFor();
+    await connectionHistoryRows("Backup sign-in check").getByText("Additional authentication required", {exact:true}).waitFor();
+    const agentBackupEn = connectionHistoryRows("Backup sign-in check via SSH agent");
+    await agentBackupEn.getByText("Sign-in confirmed via SSH agent", {exact:true}).waitFor();
+    await agentBackupEn.getByText("Agent did not list the selected key", {exact:true}).waitFor();
+    await agentBackupEn.getByText("Additional authentication required", {exact:true}).waitFor();
+    await markerHistoryEn.getByText("Marker query completed", {exact:true}).waitFor();
+    await markerHistoryEn.getByText("Marker check incomplete", {exact:true}).waitFor();
+    await changeLanguage("ru");
+    const receiptLoginHistory = connectionHistoryRows("Проверка входа по квитанции");
+    await receiptLoginHistory.getByText("Вход подтверждён", {exact:true}).waitFor();
+    await receiptLoginHistory.getByText("Ключ защищён парольной фразой", {exact:true}).waitFor();
+    const agentHistoryRu = connectionHistoryRows("Проверка входа по квитанции через SSH-агент");
+    const agentHistoryEn = connectionHistoryRows("Receipt sign-in check via SSH agent");
+    for (const [russian, english] of [
+      ["Вход через SSH-агент подтверждён", "Sign-in confirmed via SSH agent"],
+      ["Локальный SSH-агент недоступен", "Local SSH agent unavailable"],
+      ["Агент не показал выбранный ключ", "Agent did not list the selected key"],
+      ["Нет действительной подписи агента", "No valid agent signature"],
+    ]) {
+      await agentHistoryRu.getByText(russian, {exact:true}).waitFor();
+      await changeLanguage("en");
+      await agentHistoryEn.getByText(english, {exact:true}).waitFor();
+      await changeLanguage("ru");
+    }
     await p.getByText("alex@[2001:db8::1]:22", {exact:true}).waitFor();
     if (process.env.UX_SCREEN) await p.screenshot({path: process.env.UX_SCREEN + "/history.png"});
     await exact("Старее").click();
@@ -4806,9 +6450,13 @@ const fs = require("fs");
     await exact("Новее").click();
     const problems = p.getByLabel("Ошибки и неизвестные результаты");
     await problems.check();
-    await p.waitForFunction(()=>document.querySelectorAll(".connection-log tbody tr").length === 2);
+    await p.waitForFunction(()=>document.querySelectorAll(".connection-log tbody tr").length === 10);
     await p.getByText("Результат неизвестен", {exact:true}).waitFor();
-    assert.equal(await p.locator(".connection-log tbody tr").count(),2);
+    assert.equal(await p.locator(".connection-log tbody tr").count(),10);
+    assert.equal(await agentBackupRu.count(), 2);
+    const backupProblems = connectionHistoryRows("Проверка резервного входа");
+    assert.equal(await backupProblems.count(), 1);
+    await backupProblems.getByText("Нужна дополнительная аутентификация", {exact:true}).waitFor();
     await problems.uncheck();
     await fill("Сервер, логин или порт","db8");
     await p.waitForFunction(()=>document.querySelectorAll(".connection-log tbody tr").length === 1);
@@ -5805,8 +7453,26 @@ const fs = require("fs");
     assert.equal((await last("session_open")).language, "en");
     for (const name of ["My keys", "SSH agent", "Access", "Connection log", "Servers"]) {
       await p.locator(".rail").getByRole("button",{name,exact:true}).click();
+      if (name === "Connection log") await p.getByText("Access change preview", { exact: true }).waitFor();
       await noOverflow();
     }
+    await button("Preview adding your key").click();
+    const englishPreview = p.getByRole("dialog", { name: "Preview adding your key" });
+    const englishPrepare = englishPreview.getByRole("button", { name: "Show proposed change", exact: true });
+    await englishPreview.getByText(/send the selected public key without its comment and run Python 3/).waitFor();
+    for (const [message, translation] of [
+      ["Не удалось подготовить профиль со входом по ключу SSH.", "Could not prepare the profile for SSH key sign-in."],
+      ["Генератор случайных чисел недоступен.", "The random number generator is unavailable."],
+    ]) {
+      await p.evaluate((message) => { window.previewPrepareError = { code: "Io", message }; }, message);
+      await englishPrepare.click();
+      await englishPreview.getByRole("alert").filter({ hasText: translation }).waitFor();
+    }
+    await p.evaluate(() => { delete window.previewPrepareError; });
+    await englishPrepare.click();
+    await englishPreview.getByText(/Enter the host to continue to the system’s final review dialog/).waitFor();
+    assert(await englishPreview.getByRole("button", { name: "Open final review", exact: true }).isDisabled());
+    await englishPreview.getByRole("button", { name: "Cancel", exact: true }).click();
     await exact("Run security audit").click();
     await exact("Connect and audit").click();
     await exact("Export").click();

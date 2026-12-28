@@ -1,6 +1,7 @@
 import { useCallback, useContext, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AccessContext } from "../lib/appLock";
+import { hostFingerprintInput, isWatchedFingerprint } from "../lib/watchedFingerprints";
 import {
   ShieldCheck,
   ShieldAlert,
@@ -9,6 +10,7 @@ import {
   Terminal,
   Trash2,
   ArrowRight,
+  FileSearch,
   KeyRound,
   Globe,
   ChevronDown,
@@ -21,7 +23,9 @@ import { describeIpcMessage } from "../lib/ipcErrors";
 import { t, formatLocalTime } from "../i18n";
 import { fallbackDataset } from "../lib/demo";
 import { InstallKeyPanel } from "./InstallKeyPanel";
+import { AccessPreviewPanel } from "./AccessPreviewPanel";
 import { AccessAuditPanel } from "./AccessAuditPanel";
+import { AccessReceipts } from "./AccessReceipts";
 import { Modal, describeError, endpoint } from "./Ui";
 import {
   planChange,
@@ -41,6 +45,7 @@ import {
 } from "../lib/connect";
 interface Props {
   profile: ServerProfile;
+  receiptNavigationKey: string;
   terminalName?: string;
   canEmbed: boolean;
   refreshing: boolean;
@@ -50,13 +55,14 @@ interface Props {
   onLock: (locked: boolean) => void;
 }
 
-export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onEmbed, onChanged, onRemoved, onLock }: Props) {
-  const [trustResult, setTrust] = useState<{ profile: ServerProfile; value: HostTrust } | null>(null);
-  const [auditTrustError, setAuditTrustError] = useState<{profile: ServerProfile; message: string} | null>(null);
+export function ServerCard({ profile: p, receiptNavigationKey, terminalName, canEmbed, refreshing, onEmbed, onChanged, onRemoved, onLock }: Props) {
+  const [trustResult, setTrust] = useState<{ profile: ServerProfile; value: HostTrust | null } | null>(null);
+  const [trustError, setTrustError] = useState<{profile: ServerProfile; message: string} | null>(null);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [working, setWorking] = useState("");
-  const [install, setInstall] = useState(false);
+  const [install, setInstall] = useState<{profile: ServerProfile; revision: number} | null>(null);
+  const [accessPreview, setAccessPreview] = useState<{ profile: ServerProfile; revision: number } | null>(null);
   const [expected, setExpected] = useState("");
   const [preview, setPreview] = useState<{ plan: Preview; remove: boolean } | null>(null);
   const [steps, setSteps] = useState<ContactStep[] | null>(null);
@@ -77,16 +83,30 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
     return () => { active = false; };
   }, [p, demo, status.mac, status.locked, retry]);
   const busy = !!working || refreshing;
-  const trust = trustResult?.profile === p ? trustResult.value : null;
-  const trustFailure = auditTrustError?.profile === p ? auditTrustError.message : null;
-  // Rechecking local trust cannot by itself dismiss a failure in the audit's pin validation.
+  const trustSnapshot = trustResult?.profile === p ? trustResult : null;
+  const trust = trustSnapshot?.value ?? null;
+  const trustFailure = trustError?.profile === p ? trustError.message : null;
+  const fingerprint = expected.trim();
+  const validFingerprint = isWatchedFingerprint(fingerprint);
+  // Rechecking local trust cannot by itself dismiss a failure in a remote pin validation.
   const trusted = !demo && trust?.status === "Verified" && !trustFailure;
+  const canPreview = trusted && p.method === "key" && !!p.identity_path && p.host_key_verified && !!p.host_key_fingerprint;
+  useEffect(() => {
+    setInstall(null);
+  }, [p, trusted, status.locked, status.revision]);
   const onTrustLost = useCallback((message: string) => {
     setTrust(null);
-    setAuditTrustError({ profile: p, message });
+    setTrustError({ profile: p, message });
     setNotice("");
     setRetry((n) => n + 1);
   }, [p]);
+  useEffect(() => {
+    setAccessPreview(null);
+  }, [p, canPreview, status.locked, status.revision]);
+  useEffect(() => {
+    setExpected("");
+    setPreview(null);
+  }, [p.id, p.host, p.port]);
   useEffect(() => {
     if (demo) return;
     let current = true;
@@ -100,7 +120,10 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
         if (current) setTrust({ profile: p, value: v });
       })
       .catch((e) => {
-        if (current) setError(describeError(e));
+        if (current) {
+          setTrust({ profile: p, value: null });
+          setError(describeError(e));
+        }
       });
     return () => {
       current = false;
@@ -121,13 +144,16 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
       onLock(false);
     }
   }
-  const change = (remove: boolean) =>
-    run(async () =>
+  const change = (remove: boolean) => {
+    if (!remove && !validFingerprint) return;
+    return run(async () =>
       setPreview({
-        plan: await planChange(null, p.alias, remove ? null : expected.trim()),
+        plan: await planChange(null, p.alias, remove ? null : fingerprint),
         remove,
       }),
+      remove ? "local" : "pin",
     );
+  };
   function confirm() {
     if (!preview) return;
     void run(async () => {
@@ -142,7 +168,7 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
       } finally {
         setPreview(null);
       }
-    });
+    }, preview.remove ? "local" : "pin");
   }
   const verify = () =>
     run(async () => {
@@ -188,15 +214,24 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
               disabled={busy}
               value={expected}
               placeholder="SHA256:…"
-              onChange={(e) => setExpected(e.target.value)}
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              onChange={(e) => {
+                setError("");
+                setExpected(hostFingerprintInput(e.target.value));
+              }}
             />
           </label>
+          {fingerprint && !validFingerprint && (
+            <p className="warning" role="status">{t("server.pinInvalid")}</p>
+          )}
           <button
             className="btn"
-            disabled={busy || !expected.trim()}
+            disabled={busy || !validFingerprint}
             onClick={() => void change(false)}
           >
-            {t("server.confirmPin")}
+            {t(working === "pin" ? "connect.scanning" : "server.confirmPin")}
           </button>
         </div>
       ) : (
@@ -246,7 +281,9 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
       )}
       {busy && !preview && working !== "audit" && (
         <p role="status" className="feedback">
-          {working === "login" ? t("server.terminalWait") : t("common.wait")}
+          {t(working === "login"
+            ? status.mac ? "server.terminalWait" : "connect.waitWindows"
+            : working === "pin" ? "connect.confirmingPin" : "common.wait")}
         </p>
       )}
       {notice && (
@@ -315,9 +352,9 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
             {when ? <History size={17} /> : <Activity size={17} />}
             {when ? t("server.savedCheck") : t("server.noLogin")}
           </h3>
-          <p>{when ?? t("server.checkHint")}</p>
+          <p>{when ?? t(status.mac ? "server.checkHint" : "server.checkWindows")}</p>
         </div>
-        {!demo && (
+        {!demo && (status.mac || p.identity_path) && (
           <button className="btn" disabled={!trusted || busy} onClick={() => void verify()}>
             <CheckCircle2 size={16} />
             {when ? t("server.recheck") : t("server.requestCheck")}
@@ -338,13 +375,23 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
         <>
           <AccessAuditPanel
             profile={p}
-            allowed={trusted && p.method === "key" && !!p.identity_path && p.host_key_verified && !!p.host_key_fingerprint}
+            allowed={canPreview}
             busy={busy}
             run={(task) => run(task, "audit")}
             onTrustLost={onTrustLost}
           />
+          {canPreview && (
+            <button type="button" disabled={busy} className="install-link" onClick={() => setAccessPreview({ profile: p, revision: status.revision })}>
+              <FileSearch size={20} aria-hidden="true" />
+              <span>
+                <b>{t("accessPreview.open")}</b>
+                <small>{t("accessPreview.cardHint")}</small>
+              </span>
+              <ArrowRight size={17} aria-hidden="true" />
+            </button>
+          )}
           {trusted && (
-            <button disabled={busy} className="install-link" onClick={() => setInstall(true)}>
+            <button disabled={busy} className="install-link" onClick={() => setInstall({profile: p, revision: status.revision})}>
               <KeyRound size={20} />
               <span>
                 <b>{t("install.open")}</b>
@@ -352,6 +399,11 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
               </span>
               <ArrowRight size={17} />
             </button>
+          )}
+          {!status.locked && (
+            <AccessReceipts key={receiptNavigationKey} profile={p} revision={status.revision} enabled={status.enabled}
+              disabled={busy || !trustSnapshot} trust={trustSnapshot && (trust ?? "failed")}
+              trustFailure={trustFailure} onTrustLost={onTrustLost} />
           )}
           <details className="fold">
             <summary>
@@ -493,16 +545,23 @@ export function ServerCard({ profile: p, terminalName, canEmbed, refreshing, onE
           </div>
         </Modal>
       )}
-      {trusted && install && (
+      {trusted && !status.locked && install?.profile === p && install.revision === status.revision && (
         <Modal titleId="install-title">
           <InstallKeyPanel
             profile={p}
-            onClose={() => setInstall(false)}
+            revision={install.revision}
+            onClose={() => setInstall(null)}
+            onTrustLost={onTrustLost}
             onChanged={(result) => {
               onChanged(result);
               setNotice(t("server.accessChanged"));
             }}
           />
+        </Modal>
+      )}
+      {canPreview && !status.locked && accessPreview?.profile === p && accessPreview.revision === status.revision && (
+        <Modal titleId="access-preview-title">
+          <AccessPreviewPanel profile={p} onClose={() => setAccessPreview(null)} onTrustLost={onTrustLost} />
         </Modal>
       )}
     </article>

@@ -11,8 +11,10 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::PathBuf,
+    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
+        mpsc::SyncSender,
         Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -189,22 +191,62 @@ struct Context {
     revision: u64,
     english: bool,
     profile: ServerProfile,
-    binding: Vec<u8>,
+    policy: PromptPolicy,
 }
+
+enum PromptPolicy {
+    Saved(Vec<u8>),
+    Installer(InstallerPrompt),
+}
+
+pub(crate) struct InstallerPrompt {
+    pub deadline: Instant,
+    pub revalidate: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    pub rejected: SyncSender<CoreError>,
+}
+
 struct Request<'a> {
     context: &'a Context,
     active: &'a AtomicBool,
 }
 
 impl Request<'_> {
-    fn alive(&self) -> bool {
-        self.active.load(Ordering::Acquire) && self.context.gate.login_valid(self.context.revision)
+    fn running(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+            && match &self.context.policy {
+                PromptPolicy::Saved(_) => true,
+                PromptPolicy::Installer(installer) => Instant::now() < installer.deadline,
+            }
     }
+
+    fn alive(&self) -> bool {
+        self.running() && self.context.gate.login_valid(self.context.revision)
+    }
+
+    fn allow_reply(&self) -> bool {
+        if let PromptPolicy::Installer(installer) = &self.context.policy {
+            if !self.alive() {
+                return false;
+            }
+            if let Err(error) = (installer.revalidate)() {
+                let _ = installer.rejected.try_send(error);
+                return false;
+            }
+        }
+        self.alive()
+    }
+
     fn prompt(&self, kind: Kind, notice: i32) -> Option<(Zeroizing<Vec<u8>>, bool)> {
         use std::ffi::{c_void, CString};
         extern "C" fn alive(data: *const c_void) -> i32 {
             // SAFETY: the synchronous call only checks this request on the calling thread.
             i32::from(unsafe { &*data.cast::<Request>() }.alive())
+        }
+        extern "C" fn running(data: *const c_void) -> i32 {
+            // SAFETY: the native call keeps the request alive until its sheet
+            // and completion handler finish. The main thread reads only the
+            // immutable deadline and atomic running flag.
+            i32::from(unsafe { &*data.cast::<Request>() }.running())
         }
         extern "C" {
             fn ssh_login_prompt(
@@ -213,15 +255,22 @@ impl Request<'_> {
                 kind: i32,
                 notice: i32,
                 english: i32,
+                allow_remember: i32,
                 output: *mut u8,
                 capacity: usize,
+                presentable: Option<extern "C" fn(*const c_void) -> i32>,
                 check: extern "C" fn(*const c_void) -> i32,
                 data: *const c_void,
             ) -> i32;
         }
         let p = &self.context.profile;
-        let endpoint =
-            CString::new(format!("{} · {}@{}:{}", p.alias, p.user, p.host, p.port)).ok()?;
+        let allow_remember = matches!(self.context.policy, PromptPolicy::Saved(_));
+        let mut endpoint = format!("{} · {}@{}:{}", p.alias, p.user, p.host, p.port);
+        if !allow_remember && kind == Kind::Passphrase {
+            endpoint.push('\n');
+            endpoint.push_str(p.identity_path.as_deref()?);
+        }
+        let endpoint = CString::new(endpoint).ok()?;
         let mut answer = Zeroizing::new(vec![0u8; login::MAX + 1]);
         // SAFETY: the native sheet finishes or cancels before returning. It
         // does not retain the request or the caller's output afterwards.
@@ -232,8 +281,10 @@ impl Request<'_> {
                 kind as i32,
                 notice,
                 i32::from(self.context.english),
+                i32::from(allow_remember),
                 answer.as_mut_ptr(),
                 answer.len(),
+                (!allow_remember).then_some(running),
                 alive,
                 (self as *const Self).cast(),
             )
@@ -250,6 +301,17 @@ impl Request<'_> {
         mut prompt: impl FnMut(Kind, i32) -> Option<(Zeroizing<Vec<u8>>, bool)>,
     ) -> Option<Zeroizing<Vec<u8>>> {
         let ctx = self.context;
+        let PromptPolicy::Saved(binding) = &ctx.policy else {
+            if !matches!(kind, Kind::Password | Kind::Passphrase) {
+                return None;
+            }
+            let _sheet = PROMPT.try_lock().ok()?;
+            if !self.alive() {
+                return None;
+            }
+            let (secret, _) = prompt(kind, 0)?;
+            return (self.alive() && valid(&secret)).then_some(secret);
+        };
         let id = &ctx.profile.id;
         let _sheet = PROMPT.lock().ok()?;
         if !self.alive() {
@@ -264,7 +326,7 @@ impl Request<'_> {
             notice = 1;
             let _ = forget(id);
         } else {
-            match login::load(&root(), id, &ctx.binding) {
+            match login::load(&root(), id, binding) {
                 Ok(Some(secret)) if valid(&secret) => return Some(secret),
                 Ok(None) => (),
                 _ => notice = 2,
@@ -277,7 +339,7 @@ impl Request<'_> {
         if !self.alive() || !valid(&secret) {
             return None;
         }
-        if remember && login::save(&root(), id, &ctx.binding, &secret).is_err() && self.alive() {
+        if remember && login::save(&root(), id, binding, &secret).is_err() && self.alive() {
             prompt(Kind::SaveError, 0);
         }
         Some(secret)
@@ -305,8 +367,51 @@ impl Broker {
             gate,
             english,
             profile: profile.clone(),
-            binding: binding(profile, fingerprint)?,
+            policy: PromptPolicy::Saved(binding(profile, fingerprint)?),
         };
+        let (broker, path) = Self::bind(context)?;
+        cmd.env(
+            "SSH_ASKPASS",
+            std::env::current_exe().map_err(|_| unavailable())?,
+        );
+        cmd.env("SSH_ASKPASS_REQUIRE", "force");
+        cmd.env(SOCKET, path);
+        Ok(broker)
+    }
+
+    pub(crate) fn prepare_installer(
+        cmd: &mut Command,
+        profile: &ServerProfile,
+        identity: Option<&str>,
+        english: bool,
+        window: &tauri::WebviewWindow,
+        revision: u64,
+        installer: InstallerPrompt,
+    ) -> Result<Self> {
+        let failed = || CoreError::io("Не удалось открыть системный запрос данных входа SSH.");
+        let gate = window.state::<AppLock>().inner().clone();
+        gate.check_preview_revision(revision)?;
+        let mut profile = profile.clone();
+        profile.identity_path = identity.map(str::to_owned);
+        let context = Context {
+            window: window.ns_window().map_err(|_| failed())? as usize,
+            gate,
+            revision,
+            english,
+            profile,
+            policy: PromptPolicy::Installer(installer),
+        };
+        let (broker, path) = Self::bind(context).map_err(|_| failed())?;
+        cmd.env(
+            "SSH_ASKPASS",
+            std::env::current_exe().map_err(|_| failed())?,
+        )
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env(SOCKET, path);
+        Ok(broker)
+    }
+
+    fn bind(context: Context) -> Result<(Self, PathBuf)> {
         // Keep the path below Darwin's sockaddr_un limit even with long TMPDIRs.
         let dir = tempfile::Builder::new()
             .prefix("ssh-access-")
@@ -316,17 +421,14 @@ impl Broker {
         let path = dir.path().join("prompt");
         let listener = UnixListener::bind(&path).map_err(|_| unavailable())?;
         listener.set_nonblocking(true).map_err(|_| unavailable())?;
-        cmd.env(
-            "SSH_ASKPASS",
-            std::env::current_exe().map_err(|_| unavailable())?,
-        );
-        cmd.env("SSH_ASKPASS_REQUIRE", "force");
-        cmd.env(SOCKET, path);
-        Ok(Self {
-            _dir: dir,
-            listener,
-            context,
-        })
+        Ok((
+            Self {
+                _dir: dir,
+                listener,
+                context,
+            },
+            path,
+        ))
     }
 
     pub fn serve(self, pid: u32, active: Arc<AtomicBool>) {
@@ -335,8 +437,9 @@ impl Broker {
             active: &active,
         };
         let mut tried = false;
+        let installer = matches!(self.context.policy, PromptPolicy::Installer(_));
         let start = Instant::now();
-        while active.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(300) {
+        while request.running() && start.elapsed() < Duration::from_secs(300) {
             let mut fd = libc::pollfd {
                 fd: std::os::fd::AsRawFd::as_raw_fd(&self.listener),
                 events: libc::POLLIN,
@@ -364,7 +467,7 @@ impl Broker {
             {
                 break;
             }
-            let kind = if supports_local_prompts() {
+            let kind = if installer || supports_local_prompts() {
                 classify(&self.context.profile, &prompt)
             } else {
                 Kind::Challenge
@@ -375,9 +478,12 @@ impl Broker {
             if kind != Kind::Challenge {
                 tried = true;
             }
-            if !request.alive() || stream.write_all(&answer).is_err() {
+            if !request.allow_reply() || stream.write_all(&answer).is_err() {
                 break;
             }
+        }
+        if installer {
+            active.store(false, Ordering::Release);
         }
     }
 }
@@ -459,7 +565,7 @@ mod tests {
                 revision: gate.login_revision().unwrap(),
                 gate: gate.clone(),
                 english: true,
-                binding: binding(&profile, None).unwrap(),
+                policy: PromptPolicy::Saved(binding(&profile, None).unwrap()),
                 profile,
             };
             let request = Request {
@@ -499,6 +605,75 @@ mod tests {
                 .is_none());
             assert!(!saved("fixture").unwrap());
         }
+    }
+
+    #[test]
+    fn installer_leaves_saved_credentials_alone_and_revalidates_before_release() {
+        use std::sync::mpsc;
+
+        let lock = crate::test_support::ENV_LOCK.blocking_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::IsolatedEnv::new(lock, temp.path(), temp.path());
+        let gate = AppLock::new(temp.path().to_owned());
+        let profile = profile();
+        let binding = binding(&profile, None).unwrap();
+        login::save(&root(), &profile.id, &binding, b"saved fixture").unwrap();
+        let active = AtomicBool::new(true);
+        let recheck = Arc::new(AtomicBool::new(true));
+        let (rejected, rejection) = mpsc::sync_channel(1);
+        let context = Context {
+            window: 0,
+            revision: gate.login_revision().unwrap(),
+            gate,
+            english: true,
+            profile,
+            policy: PromptPolicy::Installer(InstallerPrompt {
+                deadline: Instant::now() + Duration::from_secs(30),
+                revalidate: {
+                    let recheck = recheck.clone();
+                    Arc::new(move || {
+                        if recheck.load(Ordering::Acquire) {
+                            Ok(())
+                        } else {
+                            Err(crate::plans::stale())
+                        }
+                    })
+                },
+                rejected,
+            }),
+        };
+        let request = Request {
+            context: &context,
+            active: &active,
+        };
+
+        assert!(request
+            .answer(Kind::Challenge, false, |_, _| panic!("unrecognized prompt"))
+            .is_none());
+        for retry in [false, true] {
+            let entered = || Zeroizing::new(b"entered fixture".to_vec());
+            assert_eq!(
+                request.answer(Kind::Password, retry, |kind, notice| {
+                    assert_eq!((kind, notice), (Kind::Password, 0));
+                    Some((entered(), true))
+                }),
+                Some(entered())
+            );
+            assert_eq!(
+                login::load(&root(), &context.profile.id, &binding)
+                    .unwrap()
+                    .unwrap()
+                    .as_slice(),
+                b"saved fixture"
+            );
+        }
+        assert!(request.allow_reply());
+        recheck.store(false, Ordering::Release);
+        assert!(!request.allow_reply());
+        assert_eq!(
+            rejection.try_recv().unwrap().code,
+            ssh_access_core::ErrorCode::PlanStale
+        );
     }
 
     #[test]

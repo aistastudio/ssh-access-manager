@@ -6,12 +6,25 @@ permissions:
   contents: read
 
 jobs:
+  first-key:
+    name: First key / Linux filesystem
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Test atomic creation, concurrent changes and cancellation
+        run: python3 -I -B tests/test_authorized_keys.py
+
   desktop:
     name: Desktop / ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-2022]
+        os:
+          - ${{ startsWith(github.ref, 'refs/heads/verify/') && 'macos-15-intel' || 'macos-15' }}
+          - windows-2022
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -26,6 +39,15 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+      - name: Test native vault persistence and recovery
+        if: runner.environment == 'github-hosted'
+        shell: bash
+        timeout-minutes: 30
+        run: bash scripts/test-native-vault.sh
+      - name: Test Windows host verification, profile persistence and history
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: |
+          cargo +stable test --locked -p ssh-access-manager --lib -- host_probe:: history::tests:: changes::tests::imported_pin changes::tests::repinning access_preview::tests:: preview_dialog::tests:: install::plan::tests:: audit::receipt_check:: audit::receipt_marker:: audit::receipt_auth:: audit::receipt_rechecks_the_protected_session_at_spawn preview_probe::tests:: app_lock::tests::preview_requires --test-threads=1
       - name: Test the Rust workspace
         if: runner.os == 'macOS'
         run: cargo +stable test --workspace --locked

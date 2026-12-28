@@ -3,6 +3,7 @@
 //! Модуль не зависит от Tauri: содержит разбор данных, правила и модели.
 //! Операции с файловой системой и запуск программ — в адаптерах `src-tauri`.
 
+pub mod access_plan;
 pub mod agent;
 pub mod authorized;
 pub mod connect;

@@ -91,6 +91,8 @@ pub struct Status {
 }
 
 struct Session {
+    previews: crate::access_preview::Previews,
+    receipt_checks: crate::audit::receipt_check::ReceiptChecks,
     policy: Option<Policy>,
     blocked: bool,
     manual: bool,
@@ -107,8 +109,14 @@ impl Session {
         self.activity = Instant::now();
         self.wall = SystemTime::now();
     }
+    fn cancel_checks(&self) {
+        self.previews.reset();
+        self.receipt_checks.reset();
+    }
+
     fn lock(&mut self) {
         if self.policy.is_some() || self.failed {
+            self.cancel_checks();
             self.blocked = true;
             self.manual = false;
             self.revision += 1;
@@ -168,6 +176,7 @@ impl Session {
                 return Err(e);
             }
             Ok(policy) if self.failed || policy != self.policy => {
+                self.cancel_checks();
                 self.failed = false;
                 self.policy = policy;
                 self.blocked = self.policy.is_some();
@@ -211,8 +220,23 @@ pub struct AppLock {
 }
 
 impl AppLock {
+    #[cfg(test)]
     pub fn new(dir: PathBuf) -> Self {
+        Self::with_previews(dir, Default::default())
+    }
+    #[cfg(test)]
+    pub fn with_previews(dir: PathBuf, previews: crate::access_preview::Previews) -> Self {
+        Self::with_checks(dir, previews, Default::default())
+    }
+
+    pub(crate) fn with_checks(
+        dir: PathBuf,
+        previews: crate::access_preview::Previews,
+        receipt_checks: crate::audit::receipt_check::ReceiptChecks,
+    ) -> Self {
         let mut session = Session {
+            previews,
+            receipt_checks,
             policy: None,
             failed: false,
             blocked: false,
@@ -269,6 +293,26 @@ impl AppLock {
             self.current().is_ok_and(|s| !s.blocked)
         }
     }
+    // Read-only previews also work before the user enables password protection.
+    // A lock followed by an unlock must still discard the outstanding decision.
+    pub(crate) fn check_preview_revision(&self, revision: u64) -> Result<()> {
+        self.at_preview_revision(revision, || Ok(()))
+    }
+
+    /// Keep the session stable through a short in-memory transition only.
+    /// Never perform I/O or re-enter AppLock inside the callback.
+    pub(crate) fn at_preview_revision<T>(
+        &self,
+        revision: u64,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let session = self.current()?;
+        if session.blocked || session.revision != revision {
+            return Err(crate::plans::stale());
+        }
+        work()
+    }
+
     pub(crate) fn while_unlocked(&self, work: impl FnOnce() -> Result<()>) -> Result<()> {
         let s = self.current()?;
         if s.blocked {
@@ -381,6 +425,7 @@ impl AppLock {
         vault::save_app_lock(&self.dir, before.as_deref(), after.as_deref())
             .map_err(|_| unavailable())?;
         s.policy = next;
+        s.cancel_checks();
         s.revision += 1;
         s.active();
         s.status()
@@ -512,8 +557,16 @@ pub fn watch(app: &tauri::AppHandle) {
             ssh_watch_screen(screen_locked);
             ssh_watch_deactivation(deactivated);
         }
+        crate::preview_dialog::watch_deactivation(deactivated);
     }
 }
+
+#[cfg(test)]
+mod managed_fixture;
+
+// The managed-plan checkpoint is currently exercised by the internal test harness.
+#[allow(dead_code)]
+pub(crate) mod managed_plan;
 
 #[cfg(test)]
 mod tests {
@@ -533,6 +586,23 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let gate = AppLock::new(temp.path().into());
         (temp, gate)
+    }
+
+    #[test]
+    fn preview_requires_continuous_access_in_the_same_revision() {
+        let (_temp, gate) = fixture();
+        gate.check_preview_revision(0).unwrap();
+        let enabled = gate.change(options(), "", PASSWORD).unwrap();
+        assert!(gate.check_preview_revision(0).is_err());
+        gate.check_preview_revision(enabled.revision).unwrap();
+        let locked = gate.manual_lock().unwrap();
+        assert!(gate.check_preview_revision(locked.revision).is_err());
+        let unlocked = gate.unlock(Some(PASSWORD), || false).unwrap();
+        assert!(gate.check_preview_revision(enabled.revision).is_err());
+        gate.check_preview_revision(unlocked.revision).unwrap();
+        gate.state().unwrap().activity = Instant::now() - Duration::from_secs(301);
+        assert!(gate.check_preview_revision(unlocked.revision).is_err());
+        assert!(gate.current().unwrap().blocked);
     }
 
     #[test]
