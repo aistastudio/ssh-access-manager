@@ -15,7 +15,13 @@ jobs:
         with:
           persist-credentials: false
       - name: Test atomic creation, concurrent changes and cancellation
-        run: python3 -I -B tests/test_authorized_keys.py
+        run: |
+          # The hosted runner's home can be group-writable. Keep the tests
+          # unprivileged under a private home with a root-owned parent.
+          fixture_home=$(sudo mktemp -d /var/lib/ssh-access-test.XXXXXXXX)
+          sudo chown "$(id -u):$(id -g)" "$fixture_home"
+          trap 'rmdir "$fixture_home"' EXIT
+          HOME="$fixture_home" python3 -I -B tests/test_authorized_keys.py
 
   desktop:
     name: Desktop / ${{ matrix.os }}
