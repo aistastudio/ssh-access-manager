@@ -1,41 +1,18 @@
-name: Checks
-
-on: [push, pull_request]
-
+name: Build Windows x64 for v0.2.0
+on:
+  push:
+    branches: [build/v0.2.0-windows-x64]
 permissions:
   contents: read
-
 jobs:
-  first-key:
-    name: First key / Linux filesystem
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Test atomic creation, concurrent changes and cancellation
-        run: |
-          # The hosted runner's home can be group-writable. Keep the tests
-          # unprivileged under a private home with a root-owned parent.
-          fixture_home=$(sudo mktemp -d /var/lib/ssh-access-test.XXXXXXXX)
-          sudo chown "$(id -u):$(id -g)" "$fixture_home"
-          trap 'sudo rmdir -- "$fixture_home"' EXIT
-          HOME="$fixture_home" python3 -I -B tests/test_authorized_keys.py
-
-  desktop:
-    name: Desktop / ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ${{ startsWith(github.ref, 'refs/heads/verify/') && 'macos-15-intel' || 'macos-15' }}
-          - windows-2022
-    runs-on: ${{ matrix.os }}
+  release:
+    name: Windows x64
+    runs-on: windows-2022
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: e478c95598cf771a1eb5f867ff5db34d5ba6c000
           persist-credentials: false
       - uses: actions/setup-node@v5
         with:
@@ -44,21 +21,18 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: npm ci
       - run: npm run build
-      - run: npm test
-      - name: Test native vault persistence and recovery
-        if: runner.environment == 'github-hosted'
-        shell: bash
-        timeout-minutes: 30
-        run: bash scripts/test-native-vault.sh
-      - name: Test Windows host verification, profile persistence and history
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
+      - run: cargo +stable build -p ssh-access-manager --features custom-protocol --release --locked --target x86_64-pc-windows-msvc
+      - name: Check embedded version and print checksum
+        shell: pwsh
         run: |
-          cargo +stable test --locked -p ssh-access-manager --lib -- host_probe:: history::tests:: changes::tests::imported_pin changes::tests::repinning access_preview::tests:: preview_dialog::tests:: install::plan::tests:: audit::receipt_check:: audit::receipt_marker:: audit::receipt_auth:: audit::receipt_rechecks_the_protected_session_at_spawn preview_probe::tests:: app_lock::tests::preview_requires --test-threads=1
-      - name: Test the Rust workspace
-        if: runner.os == 'macOS'
-        run: cargo +stable test --workspace --locked
-      - name: Test the audit collector
-        if: runner.os == 'macOS'
-        run: python3 -m unittest discover -s tests
-      - name: Compile the desktop app with embedded assets
-        run: cargo +stable build -p ssh-access-manager --features custom-protocol --locked
+          $bin = 'target/x86_64-pc-windows-msvc/release/ssh-access-manager.exe'
+          $info = (Get-Item $bin).VersionInfo
+          $info | Format-List FileVersion,ProductName,ProductVersion
+          if ($info.ProductVersion -notmatch '^0\.2\.0(\.0)?$') { throw 'Incorrect release version' }
+          Get-FileHash $bin -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ssh-access-manager-v0.2.0-windows-x64
+          path: target/x86_64-pc-windows-msvc/release/ssh-access-manager.exe
+          if-no-files-found: error
+          retention-days: 2
