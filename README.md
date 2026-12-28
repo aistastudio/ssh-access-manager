@@ -32,7 +32,7 @@ SSH Access Manager is a desktop app for people who manage their own servers. It 
 
 ## Build and run
 
-**0.1.0 · Early development** &nbsp; / &nbsp; Tauri 2 · Rust · React · TypeScript · xterm.js
+**0.2.0 · Early development** &nbsp; / &nbsp; Tauri 2 · Rust · React · TypeScript · xterm.js
 
 | Desktop | Support | Build requirements |
 | --- | --- | --- |

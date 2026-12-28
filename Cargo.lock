@@ -3617,7 +3617,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-access-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.12.1",
@@ -3632,7 +3632,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-access-manager"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "cc",

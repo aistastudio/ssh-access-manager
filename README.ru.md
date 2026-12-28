@@ -32,7 +32,7 @@ SSH Access Manager помогает управлять доступом к св�
 
 ## Сборка и запуск
 
-**0.1.0 · В разработке** &nbsp; / &nbsp; Tauri 2 · Rust · React · TypeScript · xterm.js
+**0.2.0 · В разработке** &nbsp; / &nbsp; Tauri 2 · Rust · React · TypeScript · xterm.js
 
 | Платформа | Поддержка | Что потребуется |
 | --- | --- | --- |
