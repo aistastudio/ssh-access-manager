@@ -163,14 +163,26 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
 
 // Все участники используют один постоянный lock-файл. Никогда не удаляем его:
 // иначе два процесса могут взять блокировки на разных inode.
-struct Lock(File);
+pub(super) struct Lock(File);
 
 impl Lock {
     fn acquire(dir: &Path) -> Result<Self> {
-        Self::open(dir, true)?.ok_or(Unavailable)
+        Self::open(dir, true, true)?.ok_or(Unavailable)
     }
 
-    fn open(dir: &Path, create: bool) -> Result<Option<Self>> {
+    fn existing(dir: &Path, exclusive: bool) -> Result<Option<Self>> {
+        let lock = Self::open(dir, false, exclusive)?;
+        if lock.is_some() {
+            return Ok(lock);
+        }
+        // A container always has a permanent lock before its first publication.
+        match fs::symlink_metadata(dir.join(DATA_FILE)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            _ => Err(Unavailable),
+        }
+    }
+
+    fn open(dir: &Path, create: bool, exclusive: bool) -> Result<Option<Self>> {
         let path = dir.join(LOCK_FILE);
         match fs::symlink_metadata(&path) {
             Ok(metadata) if regular(&metadata) => (),
@@ -184,7 +196,7 @@ impl Lock {
         let mut options = open_options();
         options
             .read(true)
-            .write(create)
+            .write(exclusive)
             .create(create)
             .truncate(false);
         #[cfg(windows)]
@@ -200,7 +212,11 @@ impl Lock {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
-            let mode = if create { libc::LOCK_EX } else { libc::LOCK_SH };
+            let mode = if exclusive {
+                libc::LOCK_EX
+            } else {
+                libc::LOCK_SH
+            };
             if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
                     return Err(Conflict);
@@ -219,7 +235,7 @@ impl Lock {
             };
             let mut offset = Default::default();
             let mut flags = LOCKFILE_FAIL_IMMEDIATELY;
-            if create {
+            if exclusive {
                 flags |= LOCKFILE_EXCLUSIVE_LOCK;
             }
             let result =
@@ -255,7 +271,7 @@ impl Drop for Lock {
 
 #[cfg(test)]
 std::thread_local! {
-    static FAILED_DIRECTORY_SYNCS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(super) static FAILED_DIRECTORY_SYNCS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 fn sync_directory(dir: &Path) -> io::Result<()> {
@@ -282,11 +298,25 @@ fn atomic_write(dir: &Path, name: &str, data: &[u8], replace: bool) -> Result<()
 }
 
 fn publish(dir: &Path, name: &str, data: &[u8], replace: bool, strict: bool) -> Result<()> {
+    replace_file(dir, name, stage_file(dir, data)?, replace, strict)
+}
+
+fn stage_file(dir: &Path, data: &[u8]) -> Result<tempfile::NamedTempFile> {
     let mut temp = tempfile::Builder::new()
         .prefix(".audit-")
         .tempfile_in(dir)?;
     temp.write_all(data)?;
     temp.as_file().sync_all()?;
+    Ok(temp)
+}
+
+fn replace_file(
+    dir: &Path,
+    name: &str,
+    temp: tempfile::NamedTempFile,
+    replace: bool,
+    strict: bool,
+) -> Result<()> {
     let path = dir.join(name);
     #[cfg(windows)]
     if strict {
@@ -444,10 +474,86 @@ fn decrypt(key: &Key, aad: &[u8], bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     Ok(payload)
 }
 
+fn read_container(dir: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+    let bytes = read_bounded(&dir.join(DATA_FILE), limit)?;
+    if bytes
+        .as_ref()
+        .is_some_and(|bytes| bytes.len() < OVERHEAD || !bytes.starts_with(FORMAT))
+    {
+        return Err(Unavailable);
+    }
+    Ok(bytes)
+}
+
+pub(super) fn lock_receipt_revision(
+    dir: &Path,
+    max_plaintext: usize,
+) -> Result<Option<(String, Lock)>> {
+    let Some(dir) = directory(dir, false)? else {
+        return Ok(None);
+    };
+    let Some(lock) = Lock::existing(&dir, false)? else {
+        return Ok(None);
+    };
+    Ok(
+        read_container(&dir, max_plaintext.min(MAX_PLAINTEXT) + OVERHEAD)?
+            .map(|bytes| (revision(&bytes), lock)),
+    )
+}
+
 struct Existing {
     plaintext: Zeroizing<Vec<u8>>,
     revision: String,
     key: Key,
+}
+
+// Keep the exclusive lock from the authenticated read through the guarded CAS
+// publication. Preparing the publication consumes the plaintext and key.
+pub(super) struct ReceiptReplacement {
+    dir: PathBuf,
+    lock: Lock,
+    aad: Vec<u8>,
+    plaintext: Zeroizing<Vec<u8>>,
+    key: Key,
+}
+
+impl ReceiptReplacement {
+    pub(super) fn open(dir: &Path, expected: &str, max_plaintext: usize) -> Result<Self> {
+        let dir = directory(dir, false)?.ok_or(Conflict)?;
+        let lock = Lock::existing(&dir, true)?.ok_or(Conflict)?;
+        let bytes =
+            read_container(&dir, max_plaintext.min(MAX_PLAINTEXT) + OVERHEAD)?.ok_or(Conflict)?;
+        if revision(&bytes) != expected {
+            return Err(Conflict);
+        }
+        let aad = context(&dir);
+        let key = Session::default().key(&dir, &aad, false)?;
+        let plaintext = decrypt(&key, &aad, &bytes)?;
+        Ok(Self {
+            dir,
+            lock,
+            aad,
+            plaintext,
+            key,
+        })
+    }
+
+    pub(super) fn plaintext(&self) -> &[u8] {
+        &self.plaintext
+    }
+
+    pub(super) fn prepare(self, plaintext: &[u8]) -> Result<impl FnOnce() -> Result<()>> {
+        if plaintext.len() > MAX_PLAINTEXT {
+            return Err(Unavailable);
+        }
+        let bytes = encrypt(&self.key, &self.aad, plaintext)?;
+        let temp = stage_file(&self.dir, &bytes)?;
+        let Self { dir, lock, .. } = self;
+        Ok(move || {
+            let _lock = lock;
+            replace_file(&dir, DATA_FILE, temp, true, true)
+        })
+    }
 }
 
 // Один сеанс владеет ключом только для подтверждённого канонического каталога.
@@ -555,12 +661,9 @@ impl Session {
     }
 
     fn existing(&mut self, dir: &Path, aad: &[u8], limit: usize) -> Result<Option<Existing>> {
-        let Some(bytes) = read_bounded(&dir.join(DATA_FILE), limit)? else {
+        let Some(bytes) = read_container(dir, limit)? else {
             return Ok(None);
         };
-        if bytes.len() < OVERHEAD || !bytes.starts_with(FORMAT) {
-            return Err(Unavailable);
-        }
         // Ключ существующего контейнера никогда не создаётся заново.
         let key = self.key(dir, aad, false)?;
         let plaintext = decrypt(&key, aad, &bytes)?;
@@ -619,12 +722,13 @@ impl Session {
         let Some(dir) = dir else {
             return Ok(None);
         };
-        let Some(_lock) = Lock::open(&dir, create_lock)? else {
-            // An existing vault must only be read under its permanent lock.
-            return match fs::symlink_metadata(dir.join(DATA_FILE)) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                _ => Err(Unavailable),
-            };
+        let lock = if create_lock {
+            Some(Lock::acquire(&dir)?)
+        } else {
+            Lock::existing(&dir, false)?
+        };
+        let Some(_lock) = lock else {
+            return Ok(None);
         };
         Ok(self
             .existing(&dir, &context(&dir), limit)?

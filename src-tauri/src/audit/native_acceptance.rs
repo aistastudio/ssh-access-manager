@@ -1,6 +1,17 @@
 //! Hosted CI acceptance test for the production Keychain and DPAPI protectors.
 
 #[cfg(all(not(test), any(target_os = "macos", windows)))]
+mod key_fingerprint;
+#[cfg(all(not(test), any(target_os = "macos", windows)))]
+use key_fingerprint::fingerprint;
+#[cfg(all(not(test), any(target_os = "macos", windows)))]
+mod managed_refs;
+#[cfg(all(not(test), any(target_os = "macos", windows)))]
+#[allow(dead_code)]
+#[path = "../plans.rs"]
+mod plans;
+
+#[cfg(all(not(test), any(target_os = "macos", windows)))]
 #[allow(dead_code)]
 mod vault;
 
@@ -18,6 +29,7 @@ fn main() {
 
 #[cfg(all(not(test), any(target_os = "macos", windows)))]
 mod acceptance {
+    use super::managed_refs::{self, Reference};
     use super::vault::{Session, Transcript, VaultError};
     use super::{
         receipt_sample::receipt,
@@ -70,6 +82,13 @@ mod acceptance {
             assert!(args.next().is_none(), "unexpected fixture argument");
             match mode.to_str() {
                 Some("stale-client") => stale_client(&root, revision),
+                Some("remove-reference") => {
+                    let inventory = managed_refs::inventory(&root).unwrap();
+                    assert_eq!(inventory.revision.as_deref(), Some(revision));
+                    assert_eq!(inventory.references.len(), 2);
+                    let selected = [(String::from("first"), "a".repeat(32))];
+                    managed_refs::remove(&root, revision, &selected, |commit| commit()).unwrap();
+                }
                 Some("read-updated") => {
                     assert_snapshot(&mut Session::default(), &root, UPDATED, revision);
                     assert_transcript(&root.join(TRANSCRIPT_DIR));
@@ -171,6 +190,7 @@ mod acceptance {
         );
 
         assert_snapshot(&mut session, root, UPDATED, &updated_revision);
+        check_managed_references(root, &protector);
         let transcript_dir = root.join(TRANSCRIPT_DIR);
         prepare_transcript(&transcript_dir);
 
@@ -318,6 +338,80 @@ mod acceptance {
             session.save(root, Some(revision), STALE_UPDATE),
             Err(VaultError::Conflict)
         );
+    }
+
+    fn check_managed_references(root: &Path, protector: &Protector) {
+        use ssh_access_core::keys::fingerprint_of_blob;
+        let first = Reference {
+            profile_id: "first".into(),
+            host: "fixture.example".into(),
+            port: 2222,
+            account: "tester".into(),
+            host_fingerprint: fingerprint_of_blob(b"native host"),
+            key_fingerprint: fingerprint_of_blob(b"native client"),
+            registrar_key: [19; 32],
+            operation: "a".repeat(32),
+            digest: "b".repeat(64),
+            generation: 1,
+            created_ms: 10,
+            expires_ms: 600_010,
+        };
+        // Same operation ID in another profile must survive a targeted removal.
+        let second = Reference {
+            profile_id: "second".into(),
+            ..first.clone()
+        };
+        managed_refs::save(root, &first).unwrap();
+        let publication = managed_refs::save(root, &second).unwrap();
+        let before = managed_refs::inventory(root).unwrap();
+        assert!(before.bytes > 0);
+        let revision = before.revision.unwrap();
+        let folder = root.join("managed-refs");
+        let data = folder.join(DATA_FILE);
+        let sealed = assert_encrypted(&data, first.host.as_bytes());
+        let target = [(second.profile_id.clone(), second.operation.clone())];
+        let unlock = protector.make_unavailable(&folder);
+        let denied = managed_refs::remove(root, &revision, &target, |commit| commit());
+        unlock();
+        assert!(denied.is_err());
+        assert_eq!(fs::read(data).unwrap(), sealed);
+        assert!(child("remove-reference", root, &revision)
+            .status()
+            .unwrap()
+            .success());
+        assert!(
+            matches!(publication.while_current(|| Ok(())), Err(e) if e.code == ssh_access_core::ErrorCode::PlanStale)
+        );
+        let stale = managed_refs::remove(root, &revision, &target, |commit| commit());
+        assert!(matches!(stale, Err(error) if error.code == ssh_access_core::ErrorCode::PlanStale));
+        let remaining = managed_refs::inventory(root).unwrap();
+        assert!(remaining.references == [second]);
+        managed_refs::remove(root, &remaining.revision.unwrap(), &target, |commit| {
+            commit()
+        })
+        .unwrap();
+        let empty = managed_refs::inventory(root).unwrap();
+        assert!(empty.references.is_empty());
+        // Seed the bounded fixture in one write instead of opening the OS
+        // protector once for each row on the hosted runner.
+        let rows: Vec<_> = (0..managed_refs::MAX_REFERENCES)
+            .map(|index| Reference {
+                operation: format!("{index:032x}"),
+                ..first.clone()
+            })
+            .collect();
+        let full =
+            serde_json::to_vec(&serde_json::json!({"version": 1, "references": rows})).unwrap();
+        let revision = Session::default()
+            .save_receipts(&folder, empty.revision.as_deref(), &full)
+            .unwrap();
+        assert!(managed_refs::save(root, &first).is_err());
+        let selected = [(first.profile_id.clone(), rows[0].operation.clone())];
+        managed_refs::remove(root, &revision, &selected, |commit| commit()).unwrap();
+        managed_refs::save(root, &first).unwrap();
+        let restored = managed_refs::inventory(root).unwrap().references;
+        assert_eq!(restored.len(), managed_refs::MAX_REFERENCES);
+        assert!(restored.contains(&first) && !restored.contains(&rows[0]));
     }
 
     fn assert_snapshot(session: &mut Session, root: &Path, expected: &[u8], revision: &str) {
